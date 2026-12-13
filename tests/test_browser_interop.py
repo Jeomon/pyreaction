@@ -126,3 +126,29 @@ def test_a_fragment_ref_focuses_and_measures_its_elements(page):
         page.wait_for_timeout(200)
         assert got["focused"] is True
         assert len(got["rects"]) == 3 and all(r["width"] > 0 for r in got["rects"])
+
+
+def test_the_inspector_shows_the_component_tree_in_debug_mode(page):
+    @component
+    def Counter():
+        n, set_n = use_state(0)
+        return html.button(f"n={n}", id="inc", on_click=lambda: set_n(n + 1))
+
+    @component
+    def App():
+        return html.main(Counter())
+
+    with serve(App, debug=True) as server:
+        open_page(page, server)
+        assert page.evaluate("pyreaction.inspect()") is True
+        page.wait_for_selector("#pyreaction-inspector summary")
+        text = page.text_content("#pyreaction-inspector")
+        assert "App" in text and "Counter" in text and "0" in text
+        page.click("#inc")
+        page.wait_for_function("document.querySelector('#pyreaction-inspector').textContent.includes('1')")
+        page.keyboard.press("Alt+Shift+KeyI")
+        page.wait_for_selector("#pyreaction-inspector", state="detached")
+
+    with serve(App) as server:  # not debug: no inspector, nothing sent
+        open_page(page, server)
+        assert page.evaluate("pyreaction.inspect()") is False

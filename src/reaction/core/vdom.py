@@ -47,7 +47,7 @@ import time
 import traceback
 import zlib
 from bisect import bisect_left
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from operator import is_
 from typing import Any
@@ -214,7 +214,7 @@ class ComponentNode:
         "type", "key", "parent", "root", "element", "depth", "children", "hooks",
         "hook_index", "pending_effects", "dirty", "mounted", "value", "subscribers",
         "subscriptions", "catch", "suspend", "waiting", "hook_count", "strict", "profile", "view_transition",
-        "memo", "hidden",
+        "memo", "hidden", "renders",
     )
 
     def __init__(self, root: Root, element: Element, key: Any, parent: Any) -> None:
@@ -254,6 +254,8 @@ class ComponentNode:
         # Set by Activity in mode="hidden": effects below are disconnected and
         # updates below render at low priority.
         self.hidden = False
+        # Renders so far, counted in debug mode for the inspector.
+        self.renders = 0
 
     @property
     def name(self) -> str:
@@ -834,6 +836,10 @@ class Root:
         self._vt_exits: list[tuple[Any, int | None]] = []
         self._vt_ids = itertools.count(1)
         self._vt_changed: set[int] = set()
+        # The inspector panel is open in the browser (debug mode): every message
+        # carries the component tree again when a render changed it.
+        self._inspecting = False
+        self._inspect_dirty = False
         # Components that called browser() before the page was live, and how to make
         # the Suspense boundaries showing their fallbacks show them once it is.
         self._browser_only: set[ComponentNode] = set()
@@ -1106,6 +1112,8 @@ class Root:
         else:
             message = self._message(self.snapshot(structure=init != "hydrate") + commands)
         message["init"] = init
+        if self.debug:
+            message["debug"] = True  # the browser offers the inspector
         if rebuild:
             message["rebuild"] = True  # the same session: the browser keeps its event numbers
         self._ack_sent = message["ack"]
@@ -1615,6 +1623,9 @@ class Root:
         if self._head_dirty:
             message["head"] = self.head_html()
             self._head_dirty = False
+        if self._inspecting and self._inspect_dirty:
+            message["inspect"] = self.inspect()
+            self._inspect_dirty = False
         if self._animate:
             if ops and (self._vt_eligible or self._transition_types):
                 # Apply inside document.startViewTransition, with the types if any.
@@ -2104,6 +2115,59 @@ class Root:
 
         return run
 
+    def inspect(self) -> list[dict[str, Any]]:
+        """The component tree for the inspector: each component's name, key, props,
+        hooks (kind and value), renders so far, and the ids of its top-level
+        elements (to highlight them). Values are shortened reprs."""
+
+        def short(value: Any) -> str:
+            try:
+                text = repr(value)
+            except Exception:
+                text = f"<{type(value).__name__}>"
+            return text if len(text) <= 120 else text[:117] + "..."
+
+        def hooks(node: ComponentNode) -> list[list[str]]:
+            out = []
+            for slot in node.hooks or ():
+                kind = type(slot).__name__.strip("_").replace("Slot", "") or "Hook"
+                if hasattr(slot, "value"):
+                    out.append([kind, short(slot.value)])
+                elif kind == "Effect":
+                    out.append([kind, "deps " + short(slot.deps)])
+                elif kind == "Ref":
+                    out.append([kind, short(slot.ref.current)])
+                elif kind == "Deferred":
+                    out.append([kind, short(slot.shown)])
+                else:
+                    out.append([kind, ""])
+            return out
+
+        def walk(children: Sequence[Any]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for child in children:
+                kind = type(child)
+                if kind is ComponentNode:
+                    element = child.element
+                    entry: dict[str, Any] = {"name": child.name, "renders": child.renders}
+                    if child.key is not None and not (type(child.key) is tuple and child.key[:1] == ("#",)):
+                        entry["key"] = short(_element_key(child.key))
+                    props = [[str(i), short(a)] for i, a in enumerate(element.args)]
+                    props += [[k, short(v)] for k, v in element.kwargs.items() if k != "children"]
+                    if props:
+                        entry["props"] = props
+                    found = hooks(child)
+                    if found:
+                        entry["hooks"] = found
+                    entry["dom"] = [n.id for n in self._dom_nodes(child.children) if type(n) is HostNode]
+                    entry["children"] = walk(child.children)
+                    out.append(entry)
+                elif kind is HostNode:
+                    out.extend(walk(child.children))
+            return out
+
+        return walk(self.container.children)
+
     def _notify(self, callback: Callable[[BaseException, str], None] | None, exc: BaseException, where: str) -> None:
         if callback is not None:
             try:
@@ -2410,6 +2474,11 @@ class Root:
                 # The hydrate message had no structure to rebuild from: send all of it.
                 self._render_dirty()
                 self._send_tree("replace", rebuild=True)
+        elif name == "#inspect" and self.debug:
+            # The inspector panel opened or closed (debug mode only: it shows state).
+            self._inspecting = bool(data.get("open"))
+            self._inspect_dirty = self._inspecting
+            self.request_flush()
         # "#ping" keeps proxies from closing an idle connection; nothing to do.
 
     def _after_handler(self, seq: int, result: Any) -> asyncio.Task[Any] | None:
@@ -2711,6 +2780,10 @@ class Root:
         node.dirty = False
         node.element = item
         kind = node.type
+        if self.debug:
+            node.renders += 1
+            if self._inspecting:
+                self._inspect_dirty = True
         if isinstance(kind, Component):
             node.hook_index = 0
             token = CURRENT.set(node)

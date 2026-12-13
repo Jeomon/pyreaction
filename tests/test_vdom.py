@@ -1105,3 +1105,29 @@ def test_a_fragment_ref_gets_a_handle_and_loses_it_on_unmount():
     setters["shown"](False)
     h.flush()
     assert refs["group"].current is None
+
+
+def test_inspect_lists_components_props_hooks_and_renders():
+    setters = {}
+
+    @component
+    def Row(label, selected=False):
+        return html.li(label)
+
+    @component
+    def App():
+        n, set_n = use_state(3)
+        setters["n"] = set_n
+        return html.ul([Row(f"r{i}", selected=i == 0, key=i) for i in range(n)])
+
+    h = Harness(App(), debug=True)
+    setters["n"](2)
+    h.flush()
+    tree = h.root.inspect()
+    app = tree[0]
+    assert app["name"] == "App" and app["renders"] == 2
+    assert app["hooks"] == [["State", "2"]]
+    rows = app["children"]
+    assert [r["key"] for r in rows] == ["0", "1"]
+    assert rows[0]["props"] == [["0", "'r0'"], ["selected", "True"]]
+    assert len(rows[0]["dom"]) == 1

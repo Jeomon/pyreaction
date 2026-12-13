@@ -21,6 +21,10 @@ between minor versions.
   (`on_sl_change` listens to `sl-change`); a `CustomEvent`'s `detail` arrives as
   `e.detail`. `unmanaged=True` leaves an element's contents to another library.
   `window.pyreaction` gives scripts `static`, `url()` and `emit()`.
+- A component inspector in debug mode: Alt+Shift+I (or `pyreaction.inspect()` in
+  the browser console) shows the component tree with each component's key,
+  props, hooks and render count, updated as the page changes; hovering one
+  outlines its elements. It is off outside debug mode, since it shows server state.
 - `memo(compare=fn)`, as React's `memo(type, compare)`; Fragment refs
   (`fragment(..., ref=r)` with `focus()`, `focus_last()`, `blur()`,
   `scroll_into_view()`, `get_client_rects()`); `on_caught_error` and

@@ -19,7 +19,7 @@ variables. Code wins over `[tool.pyreaction]`, which wins over the environment.
 | `on_error` | none | | `fn(exc, where, connection)` for uncaught errors |
 | `on_caught_error` | none | | `fn(exc, where, connection)` for errors an `ErrorBoundary` caught |
 | `on_recoverable_error` | none | | `fn(exc, where, connection)` for errors the page recovered from (server HTML that did not match: rebuilt) |
-| `debug` | `False` | `PYREACTION_DEBUG` | errors and warnings shown in the page |
+| `debug` | `False` | `PYREACTION_DEBUG` | errors and warnings shown in the page, and the component inspector (Alt+Shift+I, or `pyreaction.inspect()`) |
 | `allowed_origins` | `()` | `PYREACTION_ALLOWED_ORIGINS` (comma-separated) | extra origins allowed to open the WebSocket |
 | `max_upload_size` | 10 MiB | `PYREACTION_MAX_UPLOAD_SIZE` | bytes per uploaded file |
 | `max_pending_events` | `1000` | `PYREACTION_MAX_PENDING_EVENTS` | events a page may queue before it is disconnected |

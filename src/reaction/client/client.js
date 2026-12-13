@@ -26,6 +26,8 @@
     url: (path) => `${staticBase}/${String(path).replace(/^\//, "")}`,
     emit: (element, name, detail) =>
       element.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true })),
+    // The component inspector, in debug mode (also Alt+Shift+I).
+    inspect: () => toggleInspector(),
   });
   // Set as DOM properties: they hold live state, which attributes do not.
   const PROPS = new Set(["value", "checked", "selected", "indeterminate", "muted"]);
@@ -1024,6 +1026,112 @@
       : null;
   }
 
+  // ---- inspector (debug mode) ------------------------------------------------------
+  // The component tree as the server has it: names, keys, props, hooks and render
+  // counts. Hovering a component outlines its elements on the page.
+
+  let debugMode = false;
+  let inspector = null;
+  let outline = null;
+  const inspectOpen = new Set(); // paths of the components expanded in the panel
+
+  function toggleInspector() {
+    if (!debugMode) {
+      console.warn("pyreaction: the inspector is available in debug mode only");
+      return false;
+    }
+    const open = !inspector;
+    if (open) {
+      inspector = document.createElement("div");
+      inspector.id = "pyreaction-inspector";
+      inspector.setAttribute("role", "tree");
+      inspector.style.cssText =
+        "position:fixed;top:0;right:0;bottom:0;width:360px;overflow:auto;z-index:2147483647;" +
+        "background:#111;color:#ddd;font:12px/1.5 ui-monospace,monospace;padding:8px;box-shadow:-2px 0 8px #0006";
+      inspector.textContent = "Loading the component tree...";
+      document.body.append(inspector);
+    } else {
+      inspector.remove();
+      inspector = null;
+      showOutline(null);
+    }
+    send([0, 0, "#inspect", { open }]);
+    return open;
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (debugMode && e.altKey && e.shiftKey && e.code === "KeyI") {
+      e.preventDefault();
+      toggleInspector();
+    }
+  });
+
+  function showOutline(ids) {
+    if (!outline) {
+      outline = document.createElement("div");
+      outline.style.cssText =
+        "position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #4af;background:#4af3;display:none";
+      document.body.append(outline);
+    }
+    const rects = (ids || []).map((id) => nodes.get(id)).filter((el) => el && el.getBoundingClientRect)
+      .map((el) => el.getBoundingClientRect()).filter((r) => r.width || r.height);
+    if (!rects.length) {
+      outline.style.display = "none";
+      return;
+    }
+    const left = Math.min(...rects.map((r) => r.left)), top = Math.min(...rects.map((r) => r.top));
+    const right = Math.max(...rects.map((r) => r.right)), bottom = Math.max(...rects.map((r) => r.bottom));
+    Object.assign(outline.style, {
+      display: "block", left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px`,
+    });
+  }
+
+  function renderInspector(tree) {
+    if (!inspector) return;
+    const line = (text, color) => {
+      const span = document.createElement("span");
+      span.textContent = text;
+      if (color) span.style.color = color;
+      return span;
+    };
+    const build = (entries, path) => {
+      const list = document.createElement("div");
+      entries.forEach((entry, i) => {
+        const here = `${path}/${i}:${entry.name}`;
+        const item = document.createElement("details");
+        item.setAttribute("role", "treeitem");
+        item.style.marginLeft = path ? "12px" : "0";
+        item.open = inspectOpen.has(here) || !path;
+        item.addEventListener("toggle", () => (item.open ? inspectOpen.add(here) : inspectOpen.delete(here)));
+        const summary = document.createElement("summary");
+        summary.style.cursor = "pointer";
+        summary.append(line(entry.name, "#8cf"));
+        if (entry.key !== undefined) summary.append(line(` key=${entry.key}`, "#aaa"));
+        summary.append(line(` ×${entry.renders}`, "#777"));
+        summary.addEventListener("mouseenter", () => showOutline(entry.dom));
+        summary.addEventListener("mouseleave", () => showOutline(null));
+        item.append(summary);
+        for (const [label, rows, color] of [["props", entry.props, "#fc8"], ["hooks", entry.hooks, "#9d9"]]) {
+          for (const [name, value] of rows || []) {
+            const row = document.createElement("div");
+            row.style.marginLeft = "14px";
+            row.append(line(`${label === "hooks" ? name : name + "="}`, color), line(` ${value}`));
+            item.append(row);
+          }
+        }
+        if (entry.children && entry.children.length) item.append(build(entry.children, here));
+        list.append(item);
+      });
+      return list;
+    };
+    const scroll = inspector.scrollTop;
+    inspector.textContent = "";
+    const title = line("Components (Alt+Shift+I to close)", "#777");
+    title.style.display = "block";
+    inspector.append(title, build(tree, ""));
+    inspector.scrollTop = scroll;
+  }
+
   // ---- errors (debug mode) ---------------------------------------------------------
 
   function showErrors(errors) {
@@ -1200,6 +1308,12 @@
       if (data.head != null) setHead(data.head);
       if (data.nav) followServer(data.nav);
       if (data.errors) showErrors(data.errors);
+      if (data.init) {
+        debugMode = !!data.debug;
+        // A new session: the server's panel state is gone; ask again if it is open.
+        if (inspector) send([0, 0, "#inspect", { open: true }]);
+      }
+      if (data.inspect) renderInspector(data.inspect);
       // The page may have moved while the socket was down.
       if (data.init && here() !== url.searchParams.get("p")) navigated();
       while (outbox.length && socket.readyState === 1) send(outbox.shift());
