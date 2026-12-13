@@ -346,13 +346,17 @@ def test_head_tags_resources_and_callback_refs_in_chrome(page):
 
 
 def test_view_transition_updates_in_chrome(page):
-    from reaction import ViewTransition
+    from reaction import ViewTransition, start_transition
 
     @component
     def App():
         n, set_n = use_state(0)
+
+        async def bump():
+            set_n(lambda v: v + 1)
+
         return html.div(ViewTransition(html.p(f"n={n}", id="n"), name="count"),
-                        html.button("+", id="inc", on_click=lambda: set_n(n + 1)))
+                        html.button("+", id="inc", on_click=lambda: start_transition(bump)))
 
     with serve(App) as server:
         open_page(page, server)

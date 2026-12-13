@@ -558,6 +558,41 @@
     return value.apply(parent, args);
   }
 
+  // A Fragment ref's method (React's FragmentInstance) on its top-level elements.
+  function fragmentCall(ids, method, args) {
+    const els = ids.map((id) => nodes.get(id)).filter(Boolean);
+    const within = (list) => {
+      const out = [];
+      for (const el of list) {
+        out.push(el);
+        out.push(...el.querySelectorAll("*"));
+      }
+      return out;
+    };
+    // As React: try each element in order and keep the first that takes focus.
+    const focusFirst = (list) => {
+      for (const el of list) {
+        if (typeof el.focus !== "function") continue;
+        el.focus();
+        if (document.activeElement === el) return true;
+      }
+      return false;
+    };
+    if (method === "focus") return focusFirst(within(els));
+    if (method === "focusLast") return focusFirst(within(els).reverse());
+    if (method === "blur") {
+      const active = document.activeElement;
+      if (active && els.some((el) => el.contains(active))) active.blur();
+      return null;
+    }
+    if (method === "scrollIntoView") {
+      if (els[0]) els[0].scrollIntoView(...args);
+      return null;
+    }
+    if (method === "getClientRects") return els.flatMap((el) => Array.from(el.getClientRects(), toJson));
+    throw new Error(`a fragment has no method ${method}`);
+  }
+
   // ref.current.call/get/set from Python: run it and send the answer back.
   async function callElement(el, method, args, reply) {
     let value = null;
@@ -565,6 +600,7 @@
     try {
       if (!el) throw new Error("the element is no longer on the page");
       if (method === "#event") value = await readEvent(args);
+      else if (method === "#fragment") value = fragmentCall(...args);
       else if (method === "#get") value = el[args[0]];
       else if (method === "#set") el[args[0]] = args[1];
       else if (typeof el[method] === "function") value = await el[method](...args);
@@ -1070,8 +1106,29 @@
         // Types (add_transition_type) need the object form, where the browser has it.
         const types = Array.isArray(data.vt) ? data.vt : [];
         const withTypes = types.length && typeof ViewTransition !== "undefined" && "types" in ViewTransition.prototype;
-        animating = document
-          .startViewTransition(withTypes ? { update: () => handle(data), types } : () => handle(data))
+        // Each boundary's view-transition-class (enter, exit, update, share): the old
+        // ones before the browser captures the page, the new ones after the update,
+        // all removed once the animation is over.
+        const classed = [];
+        const setClasses = (list) => {
+          for (const [id, name] of list || []) {
+            const el = nodes.get(id);
+            if (!el) continue;
+            el.style.setProperty("view-transition-class", name);
+            classed.push(el);
+          }
+        };
+        const vtc = data.vtc || {};
+        setClasses(vtc.old);
+        const update = () => {
+          handle(data);
+          setClasses(vtc.new);
+        };
+        const transition = document.startViewTransition(withTypes ? { update, types } : update);
+        transition.finished.catch(() => {}).finally(() => {
+          for (const el of classed) el.style.removeProperty("view-transition-class");
+        });
+        animating = transition
           .updateCallbackDone.catch(() => {})
           .finally(() => {
             animating = null;

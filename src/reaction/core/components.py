@@ -195,23 +195,73 @@ def Profiler(*children: Any, id: Any, on_render: Callable[..., Any]) -> Any:
 Profiler.profiler = True
 
 
+class ViewTransitionConfig:
+    """What a mounted ViewTransition asked for, read by the reconciler to say which
+    class each boundary takes in a transition (see :func:`ViewTransition`)."""
+
+    __slots__ = ("name", "classes", "entering", "host_id")
+
+    def __init__(self) -> None:
+        self.name: str | None = None
+        self.classes: dict[str, str | None] = {}
+        self.entering = False
+        self.host_id: int | None = None
+
+    def cls(self, kind: str) -> str | None:
+        value = self.classes.get(kind) or self.classes.get("default")
+        return None if value in (None, "none") else value
+
+
 @component
-def ViewTransition(*children: Any, name: str | None = None) -> Any:
+def ViewTransition(
+    *children: Any,
+    name: str | None = None,
+    default: str | None = None,
+    enter: str | None = None,
+    exit: str | None = None,
+    update: str | None = None,
+    share: str | None = None,
+) -> Any:
     """Animate changes to ``children`` with the browser's View Transitions API, as
-    React's ``<ViewTransition>``: when an update changes anything inside, the page
-    applies it in ``document.startViewTransition``, which cross-fades by default and
-    can be styled with CSS (``::view-transition-old(name)``). Browsers without the
-    API just update. Unlike React, every update inside animates, not only those
-    from transitions.
+    React's ``<ViewTransition>``. An update from a transition (``start_transition``,
+    ``use_transition``), a deferred value catching up, a Suspense boundary showing
+    its content, or an update that called ``add_transition_type`` is applied in
+    ``document.startViewTransition``, which cross-fades by default and can be
+    styled with CSS (``::view-transition-old(name)``). Other updates apply at once.
+    Browsers without the API just update.
 
     With ``name`` the children sit in a ``<div>`` with that ``view-transition-name``,
-    so the browser can animate it on its own (a card moving to a new place: give
-    it the same name on both pages). Names must be unique on the page."""
+    so the browser animates it on its own (a card moving to a new place: give it the
+    same name on both pages). Names must be unique on the page.
+
+    ``enter``, ``exit``, ``update`` and ``share`` are CSS classes (``default`` for
+    any not given; ``"none"`` for no animation) the boundary takes during the
+    transition, as its ``view-transition-class``: ``enter`` when it mounts, ``exit``
+    when it unmounts, ``update`` when what is inside changes, and ``share`` when a
+    named boundary unmounts and another with the same name mounts in the same
+    update, so the browser morphs one into the other. Style them with
+    ``::view-transition-group(*.slide-in)``. A boundary with classes and no
+    ``name`` gets one made up for it, as in React."""
     node = CURRENT.get()
     assert node is not None
-    if not node.view_transition:
-        node.view_transition = True
-        node.root._view_transitions += 1
+    root = node.root
+    seen: Ref[Any] = use_ref(None)
+    config = node.view_transition
+    if not isinstance(config, ViewTransitionConfig):
+        config = ViewTransitionConfig()
+        node.view_transition = config
+        root._view_transitions += 1
+    classes = {"default": default, "enter": enter, "exit": exit, "update": update, "share": share}
+    config.classes = classes
+    config.entering = seen.current is None
+    if name is None and any(classes.values()):
+        if not isinstance(seen.current, str):
+            seen.current = f"pr-vt{next(root._vt_ids)}"
+        name = seen.current
+    elif seen.current is None:
+        seen.current = True
+    config.name = name
+    root._vt_pass.append(config)
     if name is None:
         return list(children)
     return html.div(*children, style={"view_transition_name": name})
@@ -258,7 +308,9 @@ def Suspense(*children: Any, fallback: Any = None) -> Any:
         if task is None or task.done():
             set_waiting(lambda n: n - 1)
         else:
-            node.root.when_done(task, lambda _: set_waiting(lambda n: n - 1))
+            root = node.root
+            root.mark_fallback()
+            root.when_done(task, lambda _: root.reveal(lambda: set_waiting(lambda n: n - 1)))
 
     node.suspend = suspend
     hidden = waiting > 0

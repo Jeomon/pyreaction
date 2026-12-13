@@ -61,7 +61,9 @@ An error while rendering shows the nearest boundary's fallback, in the server's
 HTML as well. Without a boundary, the component keeps its last good output.
 Errors in handlers and effects are logged and not caught by boundaries, as in
 React. `create_app(on_error=fn)` calls `fn(exc, where, connection)` for every
-uncaught error, for reporting to a service such as Sentry.
+uncaught error, for reporting to a service such as Sentry; `on_caught_error` and
+`on_recoverable_error` report the ones a boundary caught and the ones the page
+recovered from, as React's root options.
 
 ## JavaScript components
 

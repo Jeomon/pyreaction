@@ -1006,3 +1006,102 @@ def test_an_unmanaged_element_is_marked_and_takes_no_children():
     with pytest.raises(TypeError, match="unmanaged"):
         html.div("child", unmanaged=True)
     assert "data-pyreaction-unmanaged" not in html.div(unmanaged=False).attrs
+
+
+def test_memo_with_compare_decides_when_to_skip():
+    renders = []
+    setters = {}
+
+    @memo
+    def Plain(item):
+        renders.append(("plain", item["label"]))
+        return html.p(item["label"])
+
+    def same_id(old, new):
+        return old["item"]["id"] == new["item"]["id"]
+
+    @memo(compare=same_id)
+    def ById(item, on_pick=None):
+        renders.append(("by_id", item["label"]))
+        return html.p(item["label"])
+
+    @component
+    def App():
+        item, set_item = use_state({"id": 1, "label": "a"})
+        setters["item"] = set_item
+        return html.div(Plain(item), ById(item=item, on_pick=lambda: None))
+
+    h = Harness(App())
+    renders.clear()
+    setters["item"]({"id": 1, "label": "b"})  # a new dict, same id
+    h.flush()
+    assert renders == [("plain", "b")], "compare said the same: skipped despite a new dict and lambda"
+    setters["item"]({"id": 2, "label": "c"})
+    h.flush()
+    assert renders == [("plain", "b"), ("plain", "c"), ("by_id", "c")]
+
+
+def test_use_effect_event_works_in_effects_and_refuses_render():
+    from reaction import use_effect_event
+
+    seen = []
+    errors = []
+
+    @component
+    def App():
+        n, set_n = use_state(1)
+        log = use_effect_event(lambda: seen.append(n))
+        use_effect(lambda: log(), [])
+        try:
+            log()
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        return html.p(n)
+
+    Harness(App())
+    assert seen == [1]
+    assert errors and "during rendering" in errors[0]
+
+
+def test_caught_and_recoverable_errors_reach_their_callbacks():
+    from reaction import ErrorBoundary, Root
+
+    caught, uncaught, recovered = [], [], []
+
+    @component
+    def Broken():
+        raise ValueError("boom")
+
+    root = Root(
+        html.div(ErrorBoundary(Broken(), fallback=html.p("oops"))),
+        on_error=lambda exc, where: uncaught.append(exc),
+        on_caught_error=lambda exc, where: caught.append((type(exc), where)),
+        on_recoverable_error=lambda exc, where: recovered.append(where),
+    )
+    assert caught == [(ValueError, "rendering Broken")] and uncaught == []
+    root._special("#mismatch", {})
+    assert recovered == ["hydrating the page"]
+    root.close()
+
+
+def test_a_fragment_ref_gets_a_handle_and_loses_it_on_unmount():
+    from reaction import fragment, use_ref
+    from reaction.core.vdom import FragmentHandle
+
+    refs = {}
+    setters = {}
+
+    @component
+    def App():
+        group = use_ref()
+        shown, set_shown = use_state(True)
+        refs["group"] = group
+        setters["shown"] = set_shown
+        return html.div(fragment(html.p("a"), html.p("b"), ref=group) if shown else None)
+
+    h = Harness(App())
+    handle = refs["group"].current
+    assert isinstance(handle, FragmentHandle) and len(handle._ids()) == 2
+    setters["shown"](False)
+    h.flush()
+    assert refs["group"].current is None

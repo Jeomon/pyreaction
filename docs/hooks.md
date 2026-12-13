@@ -26,8 +26,10 @@ State, effects and the rest of React's hooks, with Python names.
 | `use_debug_value(value)` | logs the value when it changes, in debug mode |
 
 `@memo` instead of `@component` skips re-rendering while the arguments are
-unchanged. A function of your own whose name starts with `use_` and calls hooks
-is a custom hook.
+unchanged; `@memo(compare=fn)` decides instead, as React's `memo(type, compare)`:
+`fn(old_props, new_props)` gets dicts by parameter name and returns True to skip.
+`use_effect_event`'s function raises if called while rendering, as in React. A
+function of your own whose name starts with `use_` and calls hooks is a custom hook.
 
 The rules of hooks are enforced as in React: a hook inside an `if` raises
 "Rendered fewer (or more) hooks than during the previous render", a hook outside
@@ -35,7 +37,9 @@ rendering raises "Invalid hook call", and a component that sets state on every
 render stops after 50 renders with "Too many re-renders".
 
 Also available, as in React: `StrictMode` (double rendering in debug mode),
-`Profiler`, `ViewTransition` with `add_transition_type`, `lazy`, `forward_ref`,
+`Profiler`, `ViewTransition` with `add_transition_type`, Fragment refs
+(`fragment(..., ref=r)`: `r.current.focus()`, `focus_last()`, `blur()`,
+`scroll_into_view()`, `get_client_rects()`), `lazy`, `forward_ref`,
 `Children.*`, `clone_element`, `is_valid_element`, `flush_sync` and
 `request_form_reset`. Updates in the same event-loop tick are batched into one
 render, and setters are safe to call from other threads.

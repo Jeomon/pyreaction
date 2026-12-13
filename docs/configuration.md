@@ -17,6 +17,8 @@ variables. Code wins over `[tool.pyreaction]`, which wins over the environment.
 | `routes` | `()` | | extra Starlette routes, matched before the pages |
 | `prefix` | `"/_pyreaction"` | | the path of the client script and WebSocket; change it only if it clashes with your routes |
 | `on_error` | none | | `fn(exc, where, connection)` for uncaught errors |
+| `on_caught_error` | none | | `fn(exc, where, connection)` for errors an `ErrorBoundary` caught |
+| `on_recoverable_error` | none | | `fn(exc, where, connection)` for errors the page recovered from (server HTML that did not match: rebuilt) |
 | `debug` | `False` | `PYREACTION_DEBUG` | errors and warnings shown in the page |
 | `allowed_origins` | `()` | `PYREACTION_ALLOWED_ORIGINS` (comma-separated) | extra origins allowed to open the WebSocket |
 | `max_upload_size` | 10 MiB | `PYREACTION_MAX_UPLOAD_SIZE` | bytes per uploaded file |
@@ -30,6 +32,7 @@ variables. Code wins over `[tool.pyreaction]`, which wins over the environment.
 | `resume_timeout` | `30.0` | `PYREACTION_RESUME_TIMEOUT` | seconds a dropped page's state is kept for a reconnect |
 | `handoff_timeout` | `5.0` | `PYREACTION_HANDOFF_TIMEOUT` | seconds a first-HTML render waits for its page's live connection (0: render again) |
 | `max_handoffs` | `64` | `PYREACTION_MAX_HANDOFFS` | first-HTML renders that may wait at once; the oldest makes way |
+| `suspense_throttle` | `0.3` | `PYREACTION_SUSPENSE_THROTTLE` | on a live page, seconds after a fallback appeared before Suspense content shows, so sections loading together show at once (React's 300 ms) |
 | `compress` | `True` | `PYREACTION_COMPRESS` | gzip pages and static files for browsers that accept it |
 
 A project's settings:

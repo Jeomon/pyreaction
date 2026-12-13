@@ -981,7 +981,18 @@ def use_effect_event(fn: Callable[..., T]) -> Callable[..., T]:
     can be used inside an effect without being one of its dependencies."""
     latest = use_ref(fn)
     latest.current = fn
-    return use_memo(lambda: lambda *args, **kwargs: latest.current(*args, **kwargs), [])
+
+    def make() -> Callable[..., T]:
+        def call(*args: Any, **kwargs: Any) -> T:
+            if CURRENT.get() is not None:
+                # As React: it reads the latest props and state, which a render must
+                # not depend on. Call it from effects and handlers.
+                raise RuntimeError("A function wrapped in use_effect_event can't be called during rendering.")
+            return latest.current(*args, **kwargs)
+
+        return call
+
+    return use_memo(make, [])
 
 
 def use_imperative_handle(ref: Ref[Any] | None, create: Callable[[], Any], deps: Sequence[Any] | None = None) -> None:

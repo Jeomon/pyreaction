@@ -248,8 +248,9 @@ class ComponentNode:
         self.strict = False
         # Set by Profiler: (id, on_render).
         self.profile: tuple[Any, Callable[..., Any]] | None = None
-        # Set by ViewTransition: updates under it are animated by the browser.
-        self.view_transition = False
+        # Set by ViewTransition (its ViewTransitionConfig; False otherwise): updates
+        # under it are animated by the browser.
+        self.view_transition: Any = False
         # Set by Activity in mode="hidden": effects below are disconnected and
         # updates below render at low priority.
         self.hidden = False
@@ -522,6 +523,44 @@ class ElementHandle:
         return f"<ElementHandle {self.id}>"
 
 
+class FragmentHandle:
+    """What a ``ref`` on a fragment holds (React's FragmentInstance): acts on the
+    fragment's top-level elements, whichever they are when called."""
+
+    __slots__ = ("_node",)
+
+    def __init__(self, node: ComponentNode) -> None:
+        self._node = node
+
+    def _ids(self) -> list[int]:
+        return [n.id for n in Root._dom_nodes(self._node.children) if type(n) is HostNode]
+
+    def _send(self, method: str, *args: Any) -> Reply:
+        return self._node.root.command(0, "#fragment", [self._ids(), method, list(args)])
+
+    def focus(self) -> Reply:
+        """Focus the first element (or element inside one) that takes focus."""
+        return self._send("focus")
+
+    def focus_last(self) -> Reply:
+        """Focus the last element (or element inside one) that takes focus."""
+        return self._send("focusLast")
+
+    def blur(self) -> Reply:
+        """Take the focus away if it is inside the fragment."""
+        return self._send("blur")
+
+    def scroll_into_view(self, behavior: str = "auto", block: str = "start") -> Reply:
+        return self._send("scrollIntoView", {"behavior": behavior, "block": block})
+
+    def get_client_rects(self) -> Reply:
+        """The boxes of the top-level elements, in order: ``[{"x", "y", "width", ...}]``."""
+        return self._send("getClientRects")
+
+    def __repr__(self) -> str:
+        return f"<FragmentHandle {self._ids()}>"
+
+
 def _wants_event(fn: Callable[..., Any]) -> bool:
     """Whether a handler takes the event: it has a parameter without a default.
 
@@ -609,6 +648,20 @@ def _text_op(kind: str, node_id: int, old: str, new: str) -> list[Any]:
     if len(old) >= _APPEND_MIN and len(new) > len(old) and new.startswith(old):
         return ["+", node_id, new[len(old):]]
     return ["x", node_id, new] if kind == "x" else ["p", node_id, TEXT, new]
+
+
+def _memo_same(new: Element, old: Element) -> bool:
+    """Whether a memo component can skip rendering ``new``: its ``compare`` says so,
+    or (without one) every prop is ``same`` as before."""
+    kind = new.type
+    compare = kind.compare
+    if compare is None:
+        return _same_props(new, old)
+    try:
+        return bool(compare(kind.props(old), kind.props(new)))
+    except Exception:
+        logger.exception("The compare function of memo component %s failed", kind.__name__)
+        return False  # rendered, as when the props differ
 
 
 def _only_text(item: Element) -> str | None:
@@ -710,6 +763,9 @@ class Root:
         debug: bool = False,
         threaded: bool = True,
         on_error: Callable[[BaseException, str], None] | None = None,
+        on_caught_error: Callable[[BaseException, str], None] | None = None,
+        on_recoverable_error: Callable[[BaseException, str], None] | None = None,
+        suspense_throttle: float = 0.3,
         base: str = "",
         ops: bool = True,
         mount: bool = True,
@@ -728,6 +784,15 @@ class Root:
         # Called with (exc, where) for every error not caught by an ErrorBoundary.
         # Given here so errors in the first render reach it too.
         self.on_error = on_error
+        # As React's root options: an error an ErrorBoundary caught, and one the page
+        # recovered from by itself (server HTML that did not match: rebuilt).
+        self.on_caught_error = on_caught_error
+        self.on_recoverable_error = on_recoverable_error
+        # As React's Suspense throttle (300 ms, unstable_suspenseThrottle): on a live
+        # page, content is not revealed sooner than this after a fallback appeared,
+        # so sections loading close together show at once, not one by one.
+        self.suspense_throttle = suspense_throttle
+        self._last_fallback = -1e9
         self.title: str | None = None
         # For the server's first response: the HTTP status, or a URL to redirect to.
         self.status = 200
@@ -758,6 +823,17 @@ class Root:
         # and render_portals need not walk the tree looking for them.
         self.portals = 0
         self._transition_types: list[str] = []
+        # Whether this pass may animate, as React's view-transition-eligible lanes:
+        # it renders a transition, a deferred value, a Suspense reveal, or an update
+        # add_transition_type was called for. A plain update does not animate.
+        self._vt_eligible = False
+        # ViewTransition boundaries rendered this pass, those that unmounted (with
+        # their element's id), names made up for boundaries without one, and the
+        # boundaries whose content changed this pass.
+        self._vt_pass: list[Any] = []
+        self._vt_exits: list[tuple[Any, int | None]] = []
+        self._vt_ids = itertools.count(1)
+        self._vt_changed: set[int] = set()
         # Components that called browser() before the page was live, and how to make
         # the Suspense boundaries showing their fallbacks show them once it is.
         self._browser_only: set[ComponentNode] = set()
@@ -1387,6 +1463,8 @@ class Root:
         # Straight into the queue: schedule() would send a node inside a hidden
         # Activity back to the low-priority queue.
         self._promoted.update(low)
+        if low:
+            self._vt_eligible = True
         for node in low:
             if not node.dirty and node.mounted:
                 node.dirty = True
@@ -1473,8 +1551,11 @@ class Root:
                 node.dirty = False
                 self._render_failed(node, _too_many_renders(node.name))
                 continue
-            if self._view_transitions and not self._animate:
-                self._animate = self._under_view_transition(node)
+            if self._view_transitions:
+                boundary = self._nearest_view_transition(node)
+                if boundary is not None:
+                    self._animate = True
+                    self._vt_changed.add(id(boundary.view_transition))
             start = time.perf_counter() if self._profiling else 0.0
             self._render(node, node.element)
             if self._profiling:
@@ -1517,6 +1598,7 @@ class Root:
             self.report(exc, f"rendering {node.name}")
         else:
             logger.error("Error rendering %s, caught by an error boundary", node.name, exc_info=exc)
+            self._notify(self.on_caught_error, exc, f"rendering {node.name}")
             boundary.catch(exc)  # type: ignore[misc]
 
     def _message(self, ops: list[list[Any]]) -> dict[str, Any]:
@@ -1534,13 +1616,54 @@ class Root:
             message["head"] = self.head_html()
             self._head_dirty = False
         if self._animate:
-            if ops:
+            if ops and (self._vt_eligible or self._transition_types):
                 # Apply inside document.startViewTransition, with the types if any.
                 message["vt"] = self._transition_types or True
+                classes = self._view_transition_classes()
+                if classes:
+                    message["vtc"] = classes
             self._animate = False
         if ops:
             self._transition_types = []
+            self._vt_eligible = False
+            self._vt_pass = []
+            self._vt_exits = []
+            self._vt_changed = set()
         return message
+
+    def _view_transition_classes(self) -> dict[str, list[list[Any]]]:
+        """The view-transition-class each boundary takes in this transition, as React
+        picks them: "old" ones are set before the browser captures the page, "new"
+        ones after the update. A name that leaves and arrives again is shared."""
+        old: list[list[Any]] = []
+        new: list[list[Any]] = []
+        arriving = {c.name: c for c in self._vt_pass if c.entering and c.name and c.host_id is not None}
+        shared: set[str] = set()
+        for config, host_id in self._vt_exits:
+            other = arriving.get(config.name) if config.name else None
+            if other is not None and other.cls("share") and host_id is not None:
+                old.append([host_id, other.cls("share")])
+                shared.add(config.name)
+            elif host_id is not None and config.cls("exit"):
+                old.append([host_id, config.cls("exit")])
+        done: set[int] = set()
+        for config in self._vt_pass:
+            if config.host_id is None or id(config) in done:
+                continue
+            done.add(id(config))
+            if config.entering:
+                kind = "share" if config.name in shared else "enter"
+                if config.cls(kind):
+                    new.append([config.host_id, config.cls(kind)])
+            elif id(config) in self._vt_changed and config.cls("update"):
+                old.append([config.host_id, config.cls("update")])
+                new.append([config.host_id, config.cls("update")])
+        out: dict[str, list[list[Any]]] = {}
+        if old:
+            out["old"] = old
+        if new:
+            out["new"] = new
+        return out
 
     def add_transition_type(self, name: str) -> None:
         def apply() -> None:
@@ -1586,6 +1709,14 @@ class Root:
             release()
         for node in nodes:
             self.schedule(node)
+
+    @staticmethod
+    def _nearest_view_transition(node: Any) -> ComponentNode | None:
+        while node is not None:
+            if isinstance(node, ComponentNode) and node.view_transition:
+                return node
+            node = node.parent
+        return None
 
     @staticmethod
     def _under_view_transition(node: Any) -> bool:
@@ -1938,6 +2069,48 @@ class Root:
                 await asyncio.sleep(0.005)
             await asyncio.sleep(0)
 
+    def mark_fallback(self) -> None:
+        """A Suspense boundary started showing its fallback on the live page."""
+        if self._sink is not None:
+            self._last_fallback = time.monotonic()
+
+    def reveal(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` (a boundary showing its content again) once the throttle since
+        the last fallback has passed; :meth:`settle` waits for it."""
+        loop = self._loop
+        delay = self._last_fallback + self.suspense_throttle - time.monotonic()
+        if loop is None or self._sink is None or delay <= 0.01:
+            self.call(self._eligible(fn))
+            return
+        waited: asyncio.Future[None] = loop.create_future()
+
+        def fire() -> None:
+            if not waited.done():
+                waited.set_result(None)
+            self.call(self._eligible(fn))
+
+        def start() -> None:
+            self.track(waited)
+            loop.call_later(delay, fire)
+
+        loop.call_soon_threadsafe(start)
+
+    def _eligible(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """``fn``, marking the pass it causes as one that may animate (a reveal)."""
+
+        def run() -> None:
+            self._vt_eligible = True
+            fn()
+
+        return run
+
+    def _notify(self, callback: Callable[[BaseException, str], None] | None, exc: BaseException, where: str) -> None:
+        if callback is not None:
+            try:
+                callback(exc, where)
+            except Exception:
+                logger.exception("an error callback failed")
+
     def report(self, exc: BaseException, where: str) -> None:
         """Log an error, pass it to ``on_error``, and in debug mode show it in the browser."""
         logger.error("Error in %s", where, exc_info=exc)
@@ -2229,6 +2402,7 @@ class Root:
             # the page: usually a render reading the clock or a random number.
             message = f"the server's HTML for {self.location} did not match the live render; the page was rebuilt"
             logger.warning(message)
+            self._notify(self.on_recoverable_error, RuntimeError(message), "hydrating the page")
             if self.debug:
                 self._errors.append("Warning: " + message + " (does a component read the time or a random number?)")
                 self.request_flush()
@@ -2310,7 +2484,7 @@ class Root:
                 break
             # A memo child with the same props, tested here rather than in _update:
             # one call fewer for each of a long list's unchanged rows.
-            if prev.memo and not prev.dirty and (prev.element is item or _same_props(item, prev.element)):
+            if prev.memo and not prev.dirty and (prev.element is item or _memo_same(item, prev.element)):
                 prev.element = item
             else:
                 update(prev, item)
@@ -2349,7 +2523,7 @@ class Root:
                 prev = old[j] if j >= 0 else None
                 item_type = str if type(item) is str else item.type
                 if prev is not None and (prev.type is item_type or prev.type == item_type):
-                    if prev.memo and not prev.dirty and (prev.element is item or _same_props(item, prev.element)):
+                    if prev.memo and not prev.dirty and (prev.element is item or _memo_same(item, prev.element)):
                         prev.element = item
                     else:
                         update(prev, item)
@@ -2369,7 +2543,7 @@ class Root:
         for i in range(end_new, n_new):
             prev = old[i + shift]
             item = pairs[i][1]
-            if prev.memo and not prev.dirty and (prev.element is item or _same_props(item, prev.element)):
+            if prev.memo and not prev.dirty and (prev.element is item or _memo_same(item, prev.element)):
                 prev.element = item
             else:
                 update(prev, item)
@@ -2453,7 +2627,7 @@ class Root:
         if not node.dirty:
             if node.element is item:
                 return
-            if isinstance(node.type, Component) and node.type.memo and _same_props(item, node.element):
+            if isinstance(node.type, Component) and node.type.memo and _memo_same(item, node.element):
                 node.element = item
                 return
         self._render(node, item)
@@ -2600,6 +2774,8 @@ class Root:
                 CURRENT.reset(token)
             children = out if isinstance(out, (list, tuple)) else (out,)
         else:
+            if item.ref is not None and kind == FRAGMENT:
+                self._fragment_ref(node, item.ref)
             if isinstance(kind, Context):
                 value = item.kwargs.get("value")
                 if not same(value, node.value):
@@ -2609,8 +2785,14 @@ class Root:
             children = item.children
         ops_before = len(self.ops)
         node.children = self._reconcile(node, node.children, children)
-        if node.view_transition and len(self.ops) > ops_before and self._sink is not None:
-            self._animate = True  # a parent re-rendered and changed what is inside
+        config = node.view_transition
+        if config:
+            only = node.children[0] if len(node.children) == 1 else None
+            if hasattr(config, "host_id"):
+                config.host_id = only.id if type(only) is HostNode else None
+            if len(self.ops) > ops_before and self._sink is not None:
+                self._animate = True  # it mounted, or a render changed what is inside
+                self._vt_changed.add(id(config))
         if node.pending_effects:
             # Queued after the children's, so children's effects run first, as in React.
             self._effects.extend(node.pending_effects)
@@ -2822,14 +3004,41 @@ class Root:
                 elif kind is not TextNode:
                     self._unmount_component(child, False)
 
+    def _fragment_ref(self, node: ComponentNode, ref: Any) -> None:
+        """Give a fragment's ref its handle, once (and again if the ref changes)."""
+        current = getattr(ref, "current", None)
+        if isinstance(current, FragmentHandle) and current._node is node:
+            return
+        handle = FragmentHandle(node)
+        if hasattr(ref, "current"):
+            ref.current = handle
+        else:
+            try:
+                ref(handle)
+            except Exception as exc:
+                self.report(exc, "a fragment's callback ref")
+
     def _unmount_component(self, node: ComponentNode, emit: bool) -> None:
         node.mounted = False
+        ref = node.element.ref if node.type == FRAGMENT else None
+        if ref is not None:
+            if hasattr(ref, "current"):
+                if isinstance(ref.current, FragmentHandle) and ref.current._node is node:
+                    ref.current = None
+            else:
+                try:
+                    ref(None)
+                except Exception as exc:
+                    self.report(exc, "a fragment's callback ref")
         if node.hidden:
             node.hidden = False
             self._hidden -= 1
         if self._low:
             self._low.pop(node, None)
         if node.view_transition:
+            if self._sink is not None and hasattr(node.view_transition, "host_id"):
+                self._vt_exits.append((node.view_transition, node.view_transition.host_id))
+                self._animate = True
             node.view_transition = False
             self._view_transitions -= 1
         node.dirty = False

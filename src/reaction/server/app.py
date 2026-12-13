@@ -562,6 +562,9 @@ def create_app(
     stream: bool = UNSET,
     routes: Sequence[Any] = (),
     on_error: Callable[[BaseException, str, Any], None] | None = None,
+    on_caught_error: Callable[[BaseException, str, Any], None] | None = None,
+    on_recoverable_error: Callable[[BaseException, str, Any], None] | None = None,
+    suspense_throttle: float = UNSET,
     threaded: bool = UNSET,
     reconnect_max: int = UNSET,
     reconnect_attempts: int = UNSET,
@@ -592,7 +595,12 @@ def create_app(
     content follows in the same response when its data arrives.
     ``routes`` are extra Starlette routes (a login POST endpoint, an API), matched
     before the page. ``on_error(exc, where, connection)`` is called for every
-    error not caught by an ErrorBoundary, for Sentry-style reporting. With
+    error not caught by an ErrorBoundary, for Sentry-style reporting;
+    ``on_caught_error`` for each one a boundary caught, and ``on_recoverable_error``
+    for each the page recovered from itself (its HTML did not match the live render,
+    so the browser rebuilt it), as React's root options. On a live page a Suspense
+    boundary's content shows no sooner than ``suspense_throttle`` seconds after a
+    fallback appeared (React's 300 ms), so sections loading together show at once. With
     ``threaded`` (default) synchronous handlers and effects run in worker
     threads. After a dropped connection the page retries with growing delays of
     at most ``reconnect_max`` milliseconds. The server keeps the dropped page's
@@ -613,7 +621,7 @@ def create_app(
     The options ``debug``, ``allowed_origins`` (comma-separated), ``max_upload_size``,
     ``max_pending_events``, ``max_pending_ops``, ``data_timeout``, ``stream``,
     ``threaded``, ``reconnect_max``, ``reconnect_attempts``, ``resume_timeout``,
-    ``handoff_timeout``, ``max_handoffs`` and ``compress`` not passed here are read from ``PYREACTION_<OPTION>`` environment variables
+    ``handoff_timeout``, ``max_handoffs``, ``suspense_throttle`` and ``compress`` not passed here are read from ``PYREACTION_<OPTION>`` environment variables
     (``PYREACTION_DEBUG=1``), else take their defaults.
     """
     debug = resolve("debug", debug)
@@ -630,6 +638,7 @@ def create_app(
     handoff_timeout = resolve("handoff_timeout", handoff_timeout)
     max_handoffs = resolve("max_handoffs", max_handoffs)
     compress = resolve("compress", compress)
+    suspense_throttle = resolve("suspense_throttle", suspense_throttle)
     make = _as_factory(app)
 
     def new_root(url: str, connection: Any, base: str = "") -> Root:
@@ -637,10 +646,19 @@ def create_app(
             if on_error is not None:
                 on_error(exc, where, root.connection)
 
+        def caught(exc: BaseException, where: str) -> None:
+            if on_caught_error is not None:
+                on_caught_error(exc, where, root.connection)
+
+        def recovered(exc: BaseException, where: str) -> None:
+            if on_recoverable_error is not None:
+                on_recoverable_error(exc, where, root.connection)
+
         # Not mounted yet: the caller renders it with mount_async, off the event loop.
         # (Built first, so an error in that render reaches on_error with this root.)
         root = Root(
             make(), location=url, connection=connection, debug=debug, threaded=threaded, on_error=report, base=base,
+            on_caught_error=caught, on_recoverable_error=recovered, suspense_throttle=suspense_throttle,
             ops=False,  # a browser that connects gets a snapshot, not the mount's operations
             mount=False,
         )

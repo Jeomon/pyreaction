@@ -21,6 +21,12 @@ between minor versions.
   (`on_sl_change` listens to `sl-change`); a `CustomEvent`'s `detail` arrives as
   `e.detail`. `unmanaged=True` leaves an element's contents to another library.
   `window.pyreaction` gives scripts `static`, `url()` and `emit()`.
+- `memo(compare=fn)`, as React's `memo(type, compare)`; Fragment refs
+  (`fragment(..., ref=r)` with `focus()`, `focus_last()`, `blur()`,
+  `scroll_into_view()`, `get_client_rects()`); `on_caught_error` and
+  `on_recoverable_error`; `suspense_throttle` (300 ms, as React), so Suspense
+  sections loading close together show at once; `ViewTransition` classes
+  (`enter`, `exit`, `update`, `share`, `default`), set as `view-transition-class`.
 - A live page whose renders are slow renders them in a worker thread; updates from
   transitions and `use_deferred_value` go out after the urgent ones.
 
@@ -28,6 +34,10 @@ between minor versions.
 
 - On a custom element, `on_change` listens to its own `change` event (not `input`),
   and values are no longer turned into text in Python.
+- `ViewTransition` animates only updates from transitions, deferred values,
+  Suspense reveals, or ones that call `add_transition_type`, as in React; other
+  updates apply at once.
+- `use_effect_event`'s function raises when called during rendering, as in React.
 - A page's first render (and its HTML) runs in a worker thread when `threaded`, so
   a large page no longer holds up the other pages on the event loop: while a
   10,000-row page renders, the loop's longest pause drops from about 67 ms to

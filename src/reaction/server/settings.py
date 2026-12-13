@@ -55,6 +55,7 @@ ENV_OPTIONS: dict[str, tuple[Callable[[str], Any], Any]] = {
     "compress": (_bool, True),
     "handoff_timeout": (float, 5.0),
     "max_handoffs": (int, 64),
+    "suspense_throttle": (float, 0.3),
 }
 
 

@@ -88,3 +88,41 @@ def test_unmanaged_element_keeps_what_another_script_put_in_it(page):
         assert page.evaluate("pyreaction.url('/app.js')") == "/static/app.js"
         page.wait_for_timeout(100)
         assert got == [{"ok": True}]
+
+
+def test_a_fragment_ref_focuses_and_measures_its_elements(page):
+    from reaction import fragment, use_ref
+
+    got = {}
+
+    @component
+    def App():
+        group = use_ref()
+
+        async def first():
+            got["focused"] = await group.current.focus()
+
+        async def last():
+            await group.current.focus_last()
+
+        async def measure():
+            got["rects"] = await group.current.get_client_rects()
+
+        return html.div(
+            fragment(html.p("label"), html.input(id="a"), html.input(id="b"), ref=group),
+            html.button("first", id="first", on_click=first),
+            html.button("last", id="last", on_click=last),
+            html.button("measure", id="measure", on_click=measure),
+        )
+
+    with serve(App) as server:
+        open_page(page, server)
+        page.click("#first")
+        page.wait_for_function("document.activeElement && document.activeElement.id === 'a'")
+        page.click("#last")
+        page.wait_for_function("document.activeElement && document.activeElement.id === 'b'")
+        page.click("#measure")
+        page.wait_for_function("1")
+        page.wait_for_timeout(200)
+        assert got["focused"] is True
+        assert len(got["rects"]) == 3 and all(r["width"] > 0 for r in got["rects"])

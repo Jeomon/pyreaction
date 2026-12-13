@@ -629,9 +629,13 @@ def _wants_two(fn: Callable[..., Any]) -> bool:
     return len(positional) >= 2 or any(p.kind is p.VAR_POSITIONAL for p in params)
 
 
-def fragment(*children: Any, key: Any = None) -> Element:
-    """Group children without adding a DOM node."""
-    return Element(FRAGMENT, key, children=children)
+def fragment(*children: Any, key: Any = None, ref: Any = None) -> Element:
+    """Group children without adding a DOM node.
+
+    With ``ref``, as React 19.3's Fragment refs, ``ref.current`` acts on the
+    fragment's top-level elements: ``focus()`` (the first that takes focus),
+    ``focus_last()``, ``blur()``, ``scroll_into_view()`` and ``get_client_rects()``."""
+    return Element(FRAGMENT, key, children=children, ref=ref)
 
 
 PORTAL = "#portal"
@@ -857,14 +861,28 @@ class Component:
 
     __name__: str
 
-    def __init__(self, fn: Callable[..., Any], memo: bool = False) -> None:
+    def __init__(
+        self, fn: Callable[..., Any], memo: bool = False, compare: Callable[[Any, Any], bool] | None = None
+    ) -> None:
         self.fn = fn
         self.memo = memo
+        # memo(fn, compare): compare(old_props, new_props) is True to skip the render.
+        self.compare = compare
+        self._signature: inspect.Signature | None = None
         self.profiler = False  # set on Profiler: the reconciler times its renders
         functools.update_wrapper(self, fn)
 
     def __call__(self, *args: Any, key: Any = None, **kwargs: Any) -> Element:
         return Element(self, key, None, None, (), args, kwargs)
+
+    def props(self, element: Element) -> dict[str, Any]:
+        """An element's arguments by parameter name, as memo's ``compare`` sees them."""
+        if self._signature is None:
+            self._signature = inspect.signature(self.fn)
+        try:
+            return dict(self._signature.bind_partial(*element.args, **element.kwargs).arguments)
+        except TypeError:  # arguments the function cannot take: by position and name
+            return {**{str(i): a for i, a in enumerate(element.args)}, **element.kwargs}
 
     def __repr__(self) -> str:
         return f"<component {self.__name__}>"
@@ -882,9 +900,22 @@ def forward_ref(fn: Callable[..., Any] | Component) -> Component:
     return fn if isinstance(fn, Component) else Component(fn)
 
 
-def memo(fn: Callable[..., Any] | Component) -> Component:
-    """A component that skips re-rendering while its arguments are unchanged."""
-    return Component(fn.fn if isinstance(fn, Component) else fn, memo=True)
+def memo(
+    fn: Callable[..., Any] | Component | None = None, compare: Callable[[Any, Any], bool] | None = None
+) -> Any:
+    """A component that skips re-rendering while its arguments are unchanged.
+
+    ``compare(old_props, new_props)``, as React's ``memo(type, compare)``, decides
+    instead: True skips the render. Props are dicts by parameter name::
+
+        Row = memo(Row, compare=lambda old, new: old["item"].id == new["item"].id)
+
+        @memo(compare=lambda old, new: old["value"] == new["value"])
+        def Cell(value, on_change): ...
+    """
+    if fn is None:
+        return lambda f: memo(f, compare)
+    return Component(fn.fn if isinstance(fn, Component) else fn, memo=True, compare=compare)
 
 
 class JsComponent:

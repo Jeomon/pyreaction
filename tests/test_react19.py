@@ -459,9 +459,13 @@ def test_view_transition_marks_messages_that_change_its_children():
     @component
     def App():
         n, set_n = use_state(0)
+        async def bump():
+            set_n(n + 1)
+
         return html.div(
             ViewTransition(html.p(n), name="count"),
-            html.button("+", on_click=lambda: set_n(n + 1)),
+            html.button("+", on_click=lambda: start_transition(bump)),
+            html.a("plain", on_click=lambda: set_n(n + 1)),
         )
 
     async def main():
@@ -469,10 +473,15 @@ def test_view_transition_marks_messages_that_change_its_children():
         live.sent.clear()
         live.root.dispatch(1, live.node("button"), "click", {})
         await live.settle()
-        return live.sent, live.dom.html()
+        animated = list(live.sent)
+        live.sent.clear()
+        live.root.dispatch(2, live.node("a"), "click", {})
+        await live.settle()
+        return animated, live.sent, live.dom.html()
 
-    sent, html_ = asyncio.run(main())
-    assert any(m.get("vt") for m in sent if m["ops"])
+    sent, plain, html_ = asyncio.run(main())
+    assert any(m.get("vt") for m in sent if m["ops"]), "a transition animates"
+    assert not any(m.get("vt") for m in plain), "a plain update applies at once, as in React"
     assert 'style="view-transition-name:count"' in html_
 
 
@@ -513,3 +522,43 @@ def test_prerender_writes_complete_static_pages(tmp_path):
         assert "<title>Static</title>" in body and "client.js" not in body and "<template" not in body
     assert (tmp_path / "index.html").exists() and (tmp_path / "docs" / "intro" / "index.html").exists()
     assert "client.js" in prerender(App, ["/"], live=True)["/"]
+
+
+def test_view_transition_classes_for_enter_exit_update_and_share():
+    @component
+    def App():
+        state, set_state = use_state("list")
+
+        def go():
+            async def run():
+                set_state("detail" if state == "list" else state + "+")
+            start_transition(run)
+
+        if state == "list":
+            body = [
+                ViewTransition(html.p("card"), name="card", share="morph", exit="fade", key="small"),
+                ViewTransition(html.p("gone"), exit="fade", key="gone"),
+            ]
+        else:
+            body = [
+                ViewTransition(html.h1("card"), name="card", share="morph", key="big"),
+                ViewTransition(html.p(state), enter="slide-in", update="pulse", key="new"),
+            ]
+        return html.div(html.button("go", on_click=go), *body)
+
+    async def main():
+        live = Live(App())
+        out = []
+        for seq in (1, 2):
+            live.sent.clear()
+            live.root.dispatch(seq, live.node("button"), "click", {})
+            await live.settle()
+            out.append([m.get("vtc") for m in live.sent if m.get("vt")])
+        return out
+
+    first, second = asyncio.run(main())
+    vtc = first[0]
+    assert sorted(name for _, name in vtc["old"]) == ["fade", "morph"], "the card is shared, the other exits"
+    assert sorted(name for _, name in vtc["new"]) == ["morph", "slide-in"]
+    later = second[0]
+    assert [name for _, name in later["old"]] == ["pulse"] and [name for _, name in later["new"]] == ["pulse"]
