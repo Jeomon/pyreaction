@@ -18,7 +18,8 @@ between minor versions.
   has a hole (the nearest `Suspense` fallback) that the live page fills. On a normal
   request it does nothing. `create_app(shells=prerender(app, live=True))` serves
   the saved pages without rendering them; their live connection adopts the HTML and
-  streams the holes in as updates.
+  streams the holes in as updates. `shells` also takes the folder `prerender(out_dir=...)`
+  wrote.
 - Selective hydration: a streamed page goes live as soon as its WebSocket
   connects, not once its slowest `Suspense` boundary has loaded. Sections still
   loading arrive over the connection, so the page takes clicks meanwhile. A

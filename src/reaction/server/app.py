@@ -574,11 +574,12 @@ def create_app(
     compress: bool = UNSET,
     debug: bool = UNSET,
     prerendering: bool = False,
-    shells: Mapping[str, str] | None = None,
+    shells: Mapping[str, str] | str | Path | None = None,
 ) -> Starlette:
     """An ASGI app serving ``app`` on every GET path.
 
-    ``shells`` maps paths to pages made ahead by ``prerender(..., live=True)``: a
+    ``shells`` maps paths to pages made ahead by ``prerender(..., live=True)`` (or is
+    the folder ``prerender`` wrote them to, read once at startup): a
     request for one is answered with the saved HTML at once, without rendering. Its
     live connection renders the same shell, adopts the HTML, and fills the holes
     ``postpone()`` left as ordinary updates, so the dynamic parts stream in behind
@@ -648,6 +649,8 @@ def create_app(
     compress = resolve("compress", compress)
     suspense_throttle = resolve("suspense_throttle", suspense_throttle)
     make = _as_factory(app)
+    if isinstance(shells, (str, Path)):
+        shells = _read_shells(Path(shells))
 
     def new_root(url: str, connection: Any, base: str = "") -> Root:
         def report(exc: BaseException, where: str) -> None:
@@ -1473,6 +1476,21 @@ async def _get(asgi: Any, path: str) -> tuple[int, dict[str, str], str]:
 
     await asyncio.wait_for(asgi(scope, receive, send), timeout=None)
     return status, headers, b"".join(chunks).decode()
+
+
+def _read_shells(folder: Path) -> dict[str, str]:
+    """The pages ``prerender(out_dir=...)`` wrote: ``index.html`` is ``/``,
+    ``about/index.html`` is ``/about``."""
+    pages: dict[str, str] = {}
+    for file in sorted(folder.rglob("index.html")):
+        relative = file.parent.relative_to(folder).as_posix()
+        pages["/" if relative == "." else "/" + relative] = file.read_text(encoding="utf-8")
+    if not pages:
+        logger.warning("No prerendered pages (index.html files) in %s", folder)
+    for path, html in pages.items():
+        if "client.js" not in html:
+            logger.warning("The page for %s has no client script: prerender it with live=True", path)
+    return pages
 
 
 def prerender(

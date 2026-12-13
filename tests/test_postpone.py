@@ -54,3 +54,10 @@ def test_a_saved_shell_is_served_and_its_holes_fill_over_the_websocket():
                 break
             seen += str(ws.receive_json())
         assert "Ada" in seen  # then the hole fills, as an update
+
+
+def test_shells_load_from_the_prerender_folder(tmp_path):
+    prerender(Page, ["/", "/about"], tmp_path, live=True)
+    client = TestClient(create_app(Page, shells=tmp_path))
+    assert "loading user" in client.get("/").text and "Ada" not in client.get("/").text
+    assert client.get("/about").text == (tmp_path / "about" / "index.html").read_text()
