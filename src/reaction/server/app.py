@@ -799,6 +799,7 @@ def create_app(
                 # @page routes serve the script and socket next to their own URL.
                 base=escape(request.scope.get(_SCRIPT_BASE, root_path + prefix)),
                 app_base=escape(base),
+                static=escape(root_path + static_path),
                 page=escape(request.scope.get(_PAGE_PATH, "")),
                 reconnect_max=int(reconnect_max),
                 reconnect_attempts=int(reconnect_attempts),
@@ -897,6 +898,7 @@ def create_app(
             if resumed is not None:
                 root, timer = resumed
                 timer.cancel()
+                await root.idle()  # a render still running in a worker thread finishes first
                 root.connection = ws
                 root.set_location(url)
                 root.attach(send, hydrate=True)

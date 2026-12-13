@@ -63,6 +63,9 @@ ACTIVE_ROOT: ContextVar[Any] = ContextVar("reaction_root", default=None)
 # The action running now (a transition's task, or an event handler's completion
 # future): optimistic values set during it last until it is done.
 CURRENT_ACTION: ContextVar[Any] = ContextVar("reaction_action", default=None)
+# True while a transition's function runs: state it sets renders at low priority,
+# after the urgent updates (typing, clicks) waiting with it, as React's transition lane.
+IN_TRANSITION: ContextVar[bool] = ContextVar("reaction_transition", default=False)
 
 
 def active_root() -> Any:
@@ -148,11 +151,13 @@ class _StateSlot:
         self.value = initial() if callable(initial) else initial
 
         def set_state(new: Any) -> None:
+            low = IN_TRANSITION.get()
+
             def apply() -> None:
                 value = new(self.value) if callable(new) else new
                 if not same(value, self.value):
                     self.value = value
-                    node.root.schedule(node)
+                    node.root.schedule(node, low)
 
             node.root.call(apply)
 
@@ -173,11 +178,13 @@ class _ReducerSlot:
         self.reducer = reducer
 
         def dispatch(action: Any) -> None:
+            low = IN_TRANSITION.get()
+
             def apply() -> None:
                 value = self.reducer(self.value, action)
                 if not same(value, self.value):
                     self.value = value
-                    node.root.schedule(node)
+                    node.root.schedule(node, low)
 
             node.root.call(apply)
 
@@ -392,6 +399,29 @@ class _Counter:
         self.start: Any = None
 
 
+def _as_transition(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn``, with state it sets while running marked low priority (IN_TRANSITION)."""
+    if inspect.iscoroutinefunction(fn):
+
+        async def run_async(*args: Any) -> Any:
+            token = IN_TRANSITION.set(True)
+            try:
+                return await fn(*args)
+            finally:
+                IN_TRANSITION.reset(token)
+
+        return run_async
+
+    def run(*args: Any) -> Any:
+        token = IN_TRANSITION.set(True)
+        try:
+            return fn(*args)
+        finally:
+            IN_TRANSITION.reset(token)
+
+    return run
+
+
 def use_transition() -> tuple[bool, Callable[..., None]]:
     """``pending, start = use_transition()``; ``start(fn, *args)`` runs ``fn`` in the
     background (``async`` on the loop, otherwise in a worker thread) with ``pending``
@@ -415,7 +445,7 @@ def use_transition() -> tuple[bool, Callable[..., None]]:
                     if slot.n == 0:
                         set_pending(False)
 
-                slot.last = root.background(fn, args, done, after=slot.last)
+                slot.last = root.background(_as_transition(fn), args, done, after=slot.last)
 
             root.call(go)
 
@@ -433,7 +463,7 @@ def start_transition(fn: Callable[..., Any], *args: Any) -> None:
         if error is not None:
             root.report(error, "a transition")
 
-    root.call(lambda: root.background(fn, args, done))
+    root.call(lambda: root.background(_as_transition(fn), args, done))
 
 
 class _Optimistic:
@@ -526,7 +556,7 @@ def use_deferred_value(value: T, initial_value: Any = _MISSING) -> T:
         slot.waiting = False
         if node.mounted and not same(slot.shown, slot.target):
             slot.shown = slot.target
-            root.schedule(node)
+            root.schedule(node, True)  # low priority: urgent updates go out first
 
     if not slot.waiting:
         if not root.defer(catch_up):

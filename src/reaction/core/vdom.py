@@ -14,6 +14,8 @@ of operations on those ids, so an update costs what changed, not what exists:
                                     is the element's text, for an element whose only child
                                     is a string or number (no text node of its own)
     ["x", id, text]                 change a text node
+    ["+", id, text]                 append to a text node, or to an element's own text (a
+                                    reply streamed token by token sends each token once)
     ["e", id, name, spec]           listen to an event (null stops listening)
     ["m", id, method, args, reply]  call a method on an element (or "#get"/"#set" a
                                     property); the browser answers [seq, 0, "#reply",
@@ -53,7 +55,7 @@ from urllib.parse import parse_qs
 
 from .element import (
     FRAGMENT, PORTAL, PROPERTY_PROPS, RAW_HTML, RAW_MARK, TEXT, Component, Element, JsComponent,
-    style_changes,
+    Style, style_changes,
 )
 from .hooks import ACTIVE_ROOT, BROWSER_ONLY, CURRENT, CURRENT_ACTION, BrowserOnly, Context, EffectSlot, Suspended, same
 
@@ -62,6 +64,11 @@ logger = logging.getLogger("reaction")
 # Renders of one component within one pass before it counts as an endless loop
 # (a component that sets state every time it renders), as React does.
 MAX_RENDERS = 50
+
+# A live page whose last render pass took at least this long (React's 5 ms slice)
+# renders its next one in a worker thread, so it does not hold up the other pages
+# on the event loop; CPython switches threads every 5 ms (sys.getswitchinterval).
+LIVE_OFFLOAD_AFTER = 0.005
 
 
 def _too_many_renders(name: str) -> RuntimeError:
@@ -78,6 +85,14 @@ _SKIP = object()
 # Attributes the browser sets as live properties, which the server's HTML cannot
 # always carry (a <select>'s value, a textarea's): sent even when adopting the HTML.
 _LIVE_PROPS = PROPERTY_PROPS | {"defaultValue", "defaultChecked"}
+
+
+def _adopt_props(tag: str, attrs: dict[str, Any]) -> dict[str, Any]:
+    """What adopting server HTML must set itself: live properties, and a custom
+    element's values the HTML could not carry (False, lists, dicts)."""
+    if "-" in tag:
+        return {k: v for k, v in attrs.items() if k in _LIVE_PROPS or (type(v) is not str and type(v) is not Style)}
+    return {k: v for k, v in attrs.items() if k in _LIVE_PROPS}
 
 # The event a worker thread is handling, so state updates it makes carry its ack.
 _handling = threading.local()
@@ -580,6 +595,19 @@ def _same_props(new: Element, old: Element) -> bool:
     return True
 
 
+# Text at least this long that only grew is sent as what was added ("+"), not again
+# whole: a streamed reply would otherwise send its full text with every token.
+_APPEND_MIN = 32
+
+
+def _text_op(kind: str, node_id: int, old: str, new: str) -> list[Any]:
+    """The op that turns ``old`` into ``new``: kind "x" (a text node) or TEXT (an
+    element's own text), or "+" with only the added part."""
+    if len(old) >= _APPEND_MIN and len(new) > len(old) and new.startswith(old):
+        return ["+", node_id, new[len(old):]]
+    return ["x", node_id, new] if kind == "x" else ["p", node_id, TEXT, new]
+
+
 def _only_text(item: Element) -> str | None:
     """The text of a tag whose only child is a string or number, else None.
 
@@ -752,6 +780,10 @@ class Root:
         self._replies: dict[int, concurrent.futures.Future[Any]] = {}
         self._reply_ids = itertools.count(1)
         self._dirty: list[tuple[int, int, ComponentNode]] = []
+        # Low-priority updates (transitions, deferred values) waiting for the urgent
+        # ones to go out, in order; and whether their turn is scheduled.
+        self._low: dict[ComponentNode, None] = {}
+        self._low_scheduled = False
         self._seq = itertools.count()
         self._effects: list[EffectSlot] = []
         self._flush_scheduled = False
@@ -792,6 +824,12 @@ class Root:
         # has seen render quickly), and the seconds off_loop's work has taken.
         self.offload = True
         self.render_time = 0.0
+        # The render running in a worker thread now, if any; a close() asked for
+        # meanwhile (done once it returns); and how long the last live render pass
+        # took (seconds), which decides whether the next one leaves the loop.
+        self._offload_work: asyncio.Future[Any] | None = None
+        self._close_pending = False
+        self._last_render = 0.0
         # The loop that serves this page and its thread, once known (off_loop or
         # attach): closing from another thread cancels tasks through it.
         self._home_loop: asyncio.AbstractEventLoop | None = None
@@ -834,6 +872,12 @@ class Root:
                 return fn(*args)
             finally:
                 self.render_time += time.perf_counter() - start
+        return await self._offload(fn, *args)
+
+    async def _offload(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run ``fn(*args)`` on this tree in a worker thread, holding every update
+        made meanwhile from elsewhere (see :meth:`call`) until it returns."""
+        loop = asyncio.get_running_loop()
 
         def run() -> Any:
             self._render_thread = threading.get_ident()
@@ -847,6 +891,7 @@ class Root:
         self._off_loop = True
         self._render_loop = loop
         work = asyncio.ensure_future(asyncio.to_thread(run))
+        self._offload_work = work
         try:
             return await asyncio.shield(work)
         except asyncio.CancelledError:
@@ -859,8 +904,32 @@ class Root:
                 self._off_loop = False
                 held, self._held = self._held, []
             self._render_loop = None
+            self._offload_work = None
             for update in held:
                 self.call(update)
+            if self._close_pending:
+                self._close_pending = False
+                self.close()
+
+    async def idle(self) -> None:
+        """Wait until no render of this tree is running in a worker thread."""
+        while self._offload_work is not None:
+            await asyncio.wait([self._offload_work])
+
+    def _slow(self) -> bool:
+        """Whether this live page's next render goes to a worker thread: its last one
+        took over React's 5 ms slice, long enough to hold up the other pages."""
+        return self.threaded and self._sink is not None and self._last_render >= LIVE_OFFLOAD_AFTER
+
+    async def _flush_async(self) -> None:
+        """:meth:`flush`, with a slow page's render in a worker thread."""
+        await self.idle()
+        # No await between the check and _offload marking the render as running, so
+        # two of these never render at once.
+        self._flush_scheduled = False
+        if self._dirty and self._slow():
+            await self._offload(self._render_dirty)
+        self.flush()
 
     def _loopside(self, fn: Callable[[], Any]) -> Any:
         """``fn()``, on the event loop when called from :meth:`off_loop`'s thread (which
@@ -963,6 +1032,12 @@ class Root:
 
     def close(self) -> None:
         """Unmount everything, running effect cleanups and cancelling tasks."""
+        if self._offload_work is not None and threading.get_ident() != self._render_thread:
+            # A render is running in a worker thread: unmounting under it would break
+            # it, so the page closes as soon as it returns.
+            self._close_pending = True
+            self._sink = None
+            return
         self._sink = None
         self.signal.abort()
         for child in self.container.children:
@@ -1066,7 +1141,7 @@ class Root:
                         ids.append(step)
                     if node.events:
                         events.append([node.id, {n: h.spec() for n, h in node.events.items()}])
-                    set_live = {k: v for k, v in node.attrs.items() if k in _LIVE_PROPS}
+                    set_live = _adopt_props(node.type, node.attrs)
                     if set_live:
                         props.append([node.id, set_live])
                     if node.type == "textarea":
@@ -1136,8 +1211,10 @@ class Root:
             if node.events:
                 events.append([node.id, {n: h.spec() for n, h in node.events.items()}])
             attrs = node.attrs
-            if attrs and not live_props.isdisjoint(attrs):
-                props.append([node.id, {k: v for k, v in attrs.items() if k in live_props}])
+            if attrs and (not live_props.isdisjoint(attrs) or "-" in tag):
+                set_live = _adopt_props(tag, attrs)
+                if set_live:
+                    props.append([node.id, set_live])
             if tag == "textarea":
                 if node.children:
                     return None  # its text nodes are not in the browser's walk
@@ -1156,6 +1233,9 @@ class Root:
 
     def call(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` on this root's event loop; state setters go through here."""
+        if self._render_thread is not None and threading.get_ident() == self._render_thread:
+            fn()  # the render in a worker thread updating its own tree (state set while rendering)
+            return
         if self._off_loop and threading.get_ident() != self._render_thread:
             with self._from_threads_lock:
                 if self._off_loop:  # re-checked: off_loop may have just finished
@@ -1191,12 +1271,28 @@ class Root:
         for fn in pending:
             fn()
 
-    def schedule(self, node: ComponentNode) -> None:
+    def schedule(self, node: ComponentNode, low: bool = False) -> None:
+        """Mark ``node`` to re-render. ``low`` (a transition's update, a deferred
+        value catching up): on a live page it renders in a later pass than the urgent
+        updates waiting with it, so those reach the browser first, as React's
+        transition lane. Before the page is live everything renders now."""
         if node.dirty or not node.mounted:
             return
+        if low and self._sink is not None and self._loop is not None:
+            if node not in self._low:
+                self._low[node] = None
+                self.request_flush()
+            return
+        self._low.pop(node, None)
         node.dirty = True
         heapq.heappush(self._dirty, (node.depth, next(self._seq), node))
         self.request_flush()
+
+    def _promote_low(self) -> None:
+        """The low-priority updates' turn: they render as ordinary ones now."""
+        low, self._low = self._low, {}
+        for node in low:
+            self.schedule(node)
 
     def request_flush(self) -> None:
         """Send what is pending at the end of this event-loop tick."""
@@ -1205,7 +1301,15 @@ class Root:
             return
         if self._loop is not None and not self._flush_scheduled and not self._flushing:
             self._flush_scheduled = True
-            self._loop.call_soon(self.flush)
+            self._loop.call_soon(self._scheduled_flush)
+
+    def _scheduled_flush(self) -> None:
+        # A slow page renders in a worker thread; one rendering there now finishes
+        # first. Either way the flush stays scheduled until it runs.
+        if self._offload_work is not None or (self._dirty and self._slow()):
+            self.spawn(self._flush_async())
+        else:
+            self.flush()
 
     def flush(self) -> None:
         """Re-render every dirty component, shallowest first, and send one batch of ops.
@@ -1213,6 +1317,12 @@ class Root:
         Updates made in the same event-loop tick are batched into one flush.
         Before :meth:`attach` this only renders; nothing is sent and no effect runs.
         """
+        if self._offload_work is not None and threading.get_ident() != self._render_thread:
+            # A worker thread is rendering this tree: flush once it returns.
+            if not self._flush_scheduled:
+                self._flush_scheduled = True
+                self.spawn(self._flush_async())
+            return
         self._flush_scheduled = False
         self._render_dirty()
         if self._sink is None:
@@ -1225,14 +1335,26 @@ class Root:
             self._ack_sent = message["ack"]
             self._sink(message)
         self._run_effects()
+        if self._low and self._loop is not None and not self._low_scheduled:
+            # Urgent work went out first; low-priority work renders next tick, after
+            # any event that arrived meanwhile has been queued.
+            self._low_scheduled = True
+            self._loop.call_soon(self._low_turn)
+
+    def _low_turn(self) -> None:
+        self._low_scheduled = False
+        self._promote_low()
 
     def _render_dirty(self) -> None:
         self._flushing = True
         try:
             if not self._dirty:
                 return
+            start = time.perf_counter()
             with _gc_paused():
                 self._render_all_dirty()
+            if self._sink is not None:
+                self._last_render = time.perf_counter() - start
         finally:
             self._flushing = False
         self._report_profiles()
@@ -1390,7 +1512,7 @@ class Root:
         False (and nothing scheduled) when the page is not live, as for its first HTML."""
         if self._loop is None:
             return False
-        self._loop.call_soon(fn)
+        self._loop.call_soon(self.call, fn)  # held, like any update, while a worker thread renders
         return True
 
     def track(self, future: asyncio.Future[Any]) -> None:
@@ -1567,13 +1689,18 @@ class Root:
                 self.pending_events -= 1
             self._busy = True
             try:
+                # A render in a worker thread owns the tree until it returns.
+                await self.idle()
                 if kind == "event":
                     await self._dispatch_async(*job)
                 elif kind == "batch":
                     await self._dispatch_batch(*job)
                 else:
                     await self._run_effects_async(job)
+                await self.idle()
                 if self._dirty:
+                    if self._slow():
+                        await self._offload(self._render_dirty)
                     self.flush()
             except Exception as exc:  # never let one bad job stop the session
                 self.report(exc, "the event worker")
@@ -1679,15 +1806,17 @@ class Root:
             return self._queue is not None and (not self._queue.empty() or self._busy)
 
         while True:
+            if not self._dirty and self._low and not self._low_scheduled:
+                self._promote_low()  # nothing urgent left: low-priority work's turn
             if self._dirty:
                 if self._sink is not None:
-                    self.flush()
+                    await self._flush_async()  # a slow page renders in a worker thread
                 else:
                     # Data arrived: the page renders again, as large as its mount can be.
                     await self.off_loop(self._render_dirty)
             if not waiting_on() and not queued():
                 await asyncio.sleep(0)  # done-callbacks and thread hand-offs land
-                if not self._dirty and not waiting_on() and not queued():
+                if not self._dirty and not self._low and not waiting_on() and not queued():
                     return True
                 continue
             remaining = deadline - loop.time()
@@ -2111,7 +2240,10 @@ class Root:
                 prev = old[j] if j >= 0 else None
                 item_type = str if type(item) is str else item.type
                 if prev is not None and (prev.type is item_type or prev.type == item_type):
-                    update(prev, item)
+                    if prev.memo and not prev.dirty and (prev.element is item or _same_props(item, prev.element)):
+                        prev.element = item
+                    else:
+                        update(prev, item)
                     if j < last:
                         reshaped = True  # moved
                     last = j
@@ -2201,8 +2333,8 @@ class Root:
     def _update(self, node: Any, item: Any) -> None:
         if isinstance(node, TextNode):
             if node.text != item:
+                self.ops.append(_text_op("x", node.id, node.text, item))
                 node.text = item
-                self.ops.append(["x", node.id, item])
             return
         if isinstance(node, HostNode):
             if node.serial == item._serial:
@@ -2271,7 +2403,7 @@ class Root:
                 node.dom = ()
                 ops.append(["p", node.id, TEXT, text])
             elif text != node.text:
-                ops.append(["p", node.id, TEXT, text])
+                ops.append(_text_op(TEXT, node.id, node.text, text))
             node.text = text
             return
         if node.text is not None:
@@ -2446,12 +2578,25 @@ class Root:
         if new == old:
             return
         host.dom = new
-        old_index = {node_id: i for i, node_id in enumerate(old)}
-        keep = _stable_positions([old_index.get(node_id, -1) for node_id in new])
-        before = None
+        # Nodes still at the same place from either end stay; only the part between
+        # needs the longest-increasing-run search (an insertion at the top of 10,000
+        # rows leaves one node there, not 10,001).
+        n_old, n_new = len(old), len(new)
+        start = 0
+        limit = min(n_old, n_new)
+        while start < limit and old[start] == new[start]:
+            start += 1
+        end_old, end_new = n_old, n_new
+        while end_old > start and end_new > start and old[end_old - 1] == new[end_new - 1]:
+            end_old -= 1
+            end_new -= 1
+        old_index = {old[i]: i for i in range(start, end_old)}
+        middle = new[start:end_new]
+        keep = _stable_positions([old_index.get(node_id, -1) for node_id in middle])
+        before = new[end_new] if end_new < n_new else None
         ops = self.ops
-        for j in range(len(new) - 1, -1, -1):
-            node_id = new[j]
+        for j in range(len(middle) - 1, -1, -1):
+            node_id = middle[j]
             if j not in keep:
                 ops.append(["a", host.id, node_id, before])
             before = node_id
@@ -2570,6 +2715,8 @@ class Root:
 
     def _unmount_component(self, node: ComponentNode, emit: bool) -> None:
         node.mounted = False
+        if self._low:
+            self._low.pop(node, None)
         if node.view_transition:
             node.view_transition = False
             self._view_transitions -= 1
@@ -2626,14 +2773,24 @@ class Root:
 
     @classmethod
     def _dom_ids(cls, children: list[Any]) -> list[int]:
-        # Elements and text only (a <tr> of <td>s, most elements): their own ids,
-        # without the walk that flattens components and sets portals aside.
-        ids = []
+        # Elements and text (a <tr> of <td>s), and components drawing one element (a
+        # memo row): their ids without the general walk, which flattens deeper
+        # components and sets portals aside.
+        ids: list[int] = []
+        append = ids.append
         for node in children:
             kind = type(node)
-            if kind is ComponentNode or (kind is HostNode and node.type == PORTAL):
+            if kind is ComponentNode:
+                inner = node.children
+                if len(inner) == 1:
+                    only = inner[0]
+                    if type(only) is TextNode or (type(only) is HostNode and only.type != PORTAL):
+                        append(only.id)
+                        continue
                 return [node.id for node in cls._dom_nodes(children)]
-            ids.append(node.id)
+            if kind is HostNode and node.type == PORTAL:
+                return [node.id for node in cls._dom_nodes(children)]
+            append(node.id)
         return ids
 
     @staticmethod

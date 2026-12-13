@@ -953,3 +953,56 @@ def test_an_element_reused_in_several_places_is_still_diffed_where_it_changed():
     setters["flip"](False)
     h.flush()
     assert h.html() == "<div><p><b>same</b></p><p><b>same</b></p><p><b>same</b></p></div>"
+
+
+def test_text_that_only_grew_is_sent_as_what_was_added():
+    setters = {}
+
+    @component
+    def App():
+        text, set_text = use_state("")
+        setters["text"] = set_text
+        # An element's own text, and a text node beside other children.
+        return html.div(html.p(text), html.span(text, html.b("!")))
+
+    h = Harness(App())
+    reply = "a streamed reply that is long enough to append to"
+    setters["text"](reply)
+    h.flush()  # from short text: sent whole
+    setters["text"](reply + " more")
+    ops = h.flush()
+    assert sorted(op[0] for op in ops) == ["+", "+"]
+    assert all(op[2] == " more" for op in ops)
+    setters["text"]("rewritten")  # not an extension: sent whole again
+    ops = h.flush()
+    assert {op[0] for op in ops} == {"p", "x"}
+    assert "rewritten" in h.html()
+
+
+def test_custom_elements_get_values_as_they_are_and_events_by_the_name_written():
+    from reaction import Root
+
+    el = html.sl_select(
+        items=["a", "b"], config={"open": True}, size=3, disabled=False, multiple=True, label="Pick",
+        on_sl_change=lambda e: None, on_valueChanged=lambda e: None, on_key_down=lambda e: None,
+        on_change=lambda e: None,
+    )
+    assert el.attrs == {
+        "items": ["a", "b"], "config": {"open": True}, "size": 3, "disabled": False, "multiple": True, "label": "Pick",
+    }
+    assert set(el.events) == {"sl-change", "valueChanged", "keydown", "change"}
+    # Text and numbers in the HTML; lists, dicts and False wait for the live page.
+    assert render_to_string(el) == '<sl-select size="3" multiple="" label="Pick"></sl-select>'
+    adopt = Root(el)._adopt_page()[0]["pr"][0][1]
+    assert adopt == {"items": ["a", "b"], "config": {"open": True}, "size": 3, "disabled": False, "multiple": True}
+    # Ordinary tags are unchanged: on_change is input, values are text.
+    plain = html.input(on_change=lambda e: None, size=3)
+    assert set(plain.events) == {"input"} and plain.attrs == {"size": "3"}
+
+
+def test_an_unmanaged_element_is_marked_and_takes_no_children():
+    el = html.div(id="map", unmanaged=True)
+    assert render_to_string(el) == '<div id="map" data-pyreaction-unmanaged=""></div>'
+    with pytest.raises(TypeError, match="unmanaged"):
+        html.div("child", unmanaged=True)
+    assert "data-pyreaction-unmanaged" not in html.div(unmanaged=False).attrs

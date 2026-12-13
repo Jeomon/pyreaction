@@ -83,6 +83,9 @@ TEXT = "#text"
 # Marks an element whose contents are raw HTML, so the browser does not try to
 # match them against the tree when adopting server-rendered markup.
 RAW_MARK = "data-pyreaction-raw"
+# Marks an element whose contents belong to a script or another framework
+# (``unmanaged=True``): the browser never walks, matches or rebuilds inside it.
+UNMANAGED_MARK = "data-pyreaction-unmanaged"
 
 _ATTR_ALIASES = {
     "class_name": "class",
@@ -330,11 +333,50 @@ def _event_name(prop: str) -> str | None:
 # Events whose own name ends in "capture" (onGotPointerCaptureCapture captures them).
 _CAPTURE_NAMED = frozenset({"gotpointercapture", "lostpointercapture"})
 
+# The browser's own events: on a custom element these keep their usual name
+# (on_key_down is keydown), and any other name is the element's own event.
+DOM_EVENTS = frozenset({
+    "abort", "animationcancel", "animationend", "animationiteration", "animationstart",
+    "auxclick", "beforeinput", "beforetoggle", "blur", "cancel", "canplay", "canplaythrough",
+    "change", "click", "close", "compositionend", "compositionstart", "compositionupdate",
+    "contextmenu", "copy", "cut", "dblclick", "drag", "dragend", "dragenter", "dragleave",
+    "dragover", "dragstart", "drop", "durationchange", "emptied", "ended", "error", "focus",
+    "focusin", "focusout", "formdata", "gotpointercapture", "input", "invalid", "keydown",
+    "keypress", "keyup", "load", "loadeddata", "loadedmetadata", "loadstart",
+    "lostpointercapture", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout",
+    "mouseover", "mouseup", "paste", "pause", "play", "playing", "pointercancel",
+    "pointerdown", "pointerenter", "pointerleave", "pointermove", "pointerout", "pointerover",
+    "pointerup", "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "seeked",
+    "seeking", "select", "selectionchange", "slotchange", "stalled", "submit", "suspend",
+    "timeupdate", "toggle", "touchcancel", "touchend", "touchmove", "touchstart",
+    "transitioncancel", "transitionend", "transitionrun", "transitionstart", "volumechange",
+    "waiting", "wheel", "doubleclick",
+})
+
+
+def _custom_event_name(prop: str) -> str:
+    """The event a prop of a custom element listens to: a browser event by its usual
+    name (``on_key_down`` is ``keydown``; ``on_change`` is the element's own
+    ``change``, not a form control's ``input``), else the name as written with dashes
+    for underscores (``on_sl_change`` is ``sl-change``, ``on_valueChanged`` is
+    ``valueChanged``), as React 19 keeps a custom element's event names."""
+    name = prop[3:] if prop.startswith("on_") else prop[2:]
+    capture = False
+    if name.lower().endswith("capture") and name.replace("_", "").lower() not in _CAPTURE_NAMED:
+        capture = True
+        name = name[: -len("capture")].rstrip("_")
+    joined = name.replace("_", "").lower()
+    if joined in DOM_EVENTS:
+        event = "dblclick" if joined == "doubleclick" else joined
+    else:
+        event = name.replace("_", "-")
+    return event + ":capture" if capture else event
+
 
 # What a prop name means, worked out once per name: (kind, the attribute or event
 # name it becomes). Names come from code, so few repeat endlessly; the cap keeps
 # names built at runtime (data-{x}) from growing the cache without bound.
-_ATTR, _EVENT, _PROPERTY, _KEY, _REF, _RAW, _FORM_ACTION = range(7)
+_ATTR, _EVENT, _PROPERTY, _KEY, _REF, _RAW, _FORM_ACTION, _UNMANAGED = range(8)
 _PROP_KINDS: dict[str, tuple[int, str]] = {}
 _PROP_KINDS_MAX = 10_000
 
@@ -346,6 +388,8 @@ def _classify_prop(name: str) -> tuple[int, str]:
         return _REF, name
     if name in ("dangerously_set_inner_html", "dangerouslySetInnerHTML"):
         return _RAW, name
+    if name == "unmanaged":
+        return _UNMANAGED, name
     attr = _ATTR_ALIASES.get(name, name)
     if attr in PROPERTY_PROPS:
         return _PROPERTY, attr
@@ -361,7 +405,13 @@ def _classify_prop(name: str) -> tuple[int, str]:
     return _ATTR, attr
 
 
-def _split_props(props: dict[str, Any]) -> tuple[Any, Any, dict[str, Any], dict[str, EventHandler]]:
+def _split_props(
+    props: dict[str, Any], custom: bool = False
+) -> tuple[Any, Any, dict[str, Any], dict[str, EventHandler]]:
+    """Props as key, ref, attributes and events. ``custom``: the tag is a custom
+    element (its name has a dash), which, as in React 19, gets values as they are, for
+    the browser to set as properties (lists, dicts, booleans), and events by the
+    name written (``on_sl_change`` listens to ``sl-change``)."""
     key = None
     ref = None
     attrs: dict[str, Any] = {}
@@ -374,6 +424,18 @@ def _split_props(props: dict[str, Any]) -> tuple[Any, Any, dict[str, Any], dict[
             if len(kinds) < _PROP_KINDS_MAX:
                 kinds[name] = found
         kind, target = found
+        if custom and kind == _ATTR:
+            if value is None:
+                continue
+            if target == "style" and isinstance(value, dict):
+                attrs[target] = _style_to_str(value)
+            elif type(value) is str or isinstance(value, (bool, int, float, list, dict)):
+                attrs[target] = value
+            elif isinstance(value, tuple):
+                attrs[target] = list(value)
+            else:
+                attrs[target] = str(value)
+            continue
         if kind == _ATTR:
             if value is None or value is False:
                 continue
@@ -384,6 +446,14 @@ def _split_props(props: dict[str, Any]) -> tuple[Any, Any, dict[str, Any], dict[
             else:
                 attrs[target] = str(value)
         elif kind == _EVENT:
+            if value is None:
+                continue
+            if custom:
+                target = _custom_event_name(name)
+            if not isinstance(value, EventHandler):
+                # A form submit would otherwise navigate away from the live page.
+                value = EventHandler(value, prevent_default=target == "submit")
+            events[target] = value
             if value is None:
                 continue
             if not isinstance(value, EventHandler):
@@ -400,6 +470,12 @@ def _split_props(props: dict[str, Any]) -> tuple[Any, Any, dict[str, Any], dict[
             if value is not None:
                 attrs[RAW_HTML] = str(value)
                 attrs[RAW_MARK] = ""
+        elif kind == _UNMANAGED:
+            # Its contents belong to a script or another framework (a map, an editor,
+            # an Alpine or htmx widget): no children from Python, and the browser
+            # never walks, matches or rebuilds what is inside.
+            if value:
+                attrs[UNMANAGED_MARK] = ""
         elif callable(value):  # _FORM_ACTION
             events["click"] = _form_action(value)
         elif value is not None and value is not False:
@@ -444,15 +520,17 @@ def h(tag: Any, props: dict[str, Any] | None = None, *children: Any) -> Element:
         if children:
             props["children"] = children
         return Element(tag, key, kwargs=props)
-    key, ref, attrs, events = _split_props(props or {})
+    key, ref, attrs, events = _split_props(props or {}, type(tag) is str and "-" in tag)
     _check_raw(attrs, children)
     el = Element(tag, key, attrs, events, children, ref=ref)
     return _hoist(el) if tag in HOISTED else el
 
 
 def _check_raw(attrs: dict[str, Any], children: tuple[Any, ...]) -> None:
-    if RAW_HTML in attrs and any(c is not None and c is not False for c in children):
-        raise TypeError("an element with dangerously_set_inner_html cannot also have children")
+    if (RAW_MARK in attrs or UNMANAGED_MARK in attrs) and any(c is not None and c is not False for c in children):
+        if RAW_HTML in attrs:
+            raise TypeError("an element with dangerously_set_inner_html cannot also have children")
+        raise TypeError("an unmanaged element cannot have children: its contents belong to the browser")
 
 
 def is_valid_element(value: Any) -> bool:
@@ -468,7 +546,7 @@ def clone_element(element: Element, *children: Any, **props: Any) -> Element:
     key = props.pop("key", element.key)
     if isinstance(element.type, str) and element.type not in (FRAGMENT, PORTAL):
         ref = props.pop("ref", element.ref)
-        _, _, attrs, events = _split_props(props)
+        _, _, attrs, events = _split_props(props, "-" in element.type)
         new_children = children if children else element.children
         merged = {**element.attrs, **attrs}
         _check_raw(merged, new_children)
@@ -587,7 +665,7 @@ class _TagFactory:
                 from .components import Form
 
                 return Form(*children, **props)
-            key, ref, attrs, events = _split_props(props)
+            key, ref, attrs, events = _split_props(props, "-" in self.tag)
             _check_raw(attrs, children)
             el = Element(self.tag, key, attrs, events, children, (), None, ref)
         return _hoist(el) if self.tag in HOISTED else el

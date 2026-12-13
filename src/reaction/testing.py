@@ -214,6 +214,12 @@ class _Dom:
                     attrs[op[2]] = op[3]
             elif kind == "x":
                 self.nodes[op[1]]._text = op[2]
+            elif kind == "+":
+                node = self.nodes[op[1]]
+                if node.tag is None:
+                    node._text += op[2]
+                else:
+                    self._set_text(node, node.text + op[2])
             elif kind == "e":
                 events = self.nodes[op[1]].events
                 if op[3] is None:

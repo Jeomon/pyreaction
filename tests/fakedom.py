@@ -96,6 +96,12 @@ class FakeDom:
                     node.attrs[op[2]] = op[3]
             elif kind == "x":
                 self.nodes[op[1]].text = op[2]
+            elif kind == "+":
+                node = self.nodes[op[1]]
+                if node.tag is None:
+                    node.text += op[2]
+                else:
+                    self._set_text(node, "".join(c.text for c in node.children) + op[2])
             elif kind == "e":
                 node = self.nodes[op[1]]
                 if op[3] is None:
@@ -311,7 +317,7 @@ def texts(ops: list[list[Any]]) -> list[str]:
     elements holding their own text ("#text" when created, or set with "p")."""
     out = []
     for op in ops:
-        if op[0] in ("t", "x"):
+        if op[0] in ("t", "x", "+"):
             out.append(op[2])
         elif op[0] == "c" and len(op) > 3 and "#text" in op[3]:
             out.append(op[3]["#text"])

@@ -40,7 +40,8 @@ The package is `pyreaction`, the import is `reaction`, and the command is
 - **Small updates**
   The server diffs the tree and sends only DOM operations, such as "set the text of
   node 12". A click on a small page is a round trip of about a third of a
-  millisecond on the server.
+  millisecond on the server, and text streamed token by token (a chat reply) sends
+  only what was added.
 
 - **Resilient connections**
   Pages reconnect by themselves and resume with their state, and typing is never
@@ -48,7 +49,9 @@ The package is `pyreaction`, the import is `reaction`, and the command is
 
 - **Large pages stay fast**
   `VirtualList` renders only the rows in view, and per-page stores with selectors
-  re-render only the components whose part changed.
+  re-render only the components whose part changed. A page whose renders are slow
+  renders in a worker thread, so it does not hold up the other pages, and updates
+  from transitions and `use_deferred_value` go out after the urgent ones.
 
 - **Fits your stack**
   Run it alone, mount it in FastAPI (with `Depends`), put it in front of Django or
@@ -56,7 +59,11 @@ The package is `pyreaction`, the import is `reaction`, and the command is
 
 - **Escape hatches**
   Wrap any JavaScript or React widget, run code in the browser with `js()`, call
-  element methods from Python, and read any event property on demand.
+  element methods from Python, and read any event property on demand. Custom
+  elements (Lit, Shoelace) get lists and dicts as properties and their own events
+  by name, with `e.detail`; `unmanaged=True` leaves an element's contents to another
+  library; and `window.pyreaction` lets other scripts find static files and reach
+  Python handlers.
 
 - **Testable and typed**
   A fake browser for unit tests, a live server helper for Playwright, and typed

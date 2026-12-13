@@ -12,7 +12,7 @@ from __future__ import annotations
 from html import escape
 from typing import Any
 
-from .element import PORTAL, RAW_HTML, Element, JsComponent
+from .element import PORTAL, RAW_HTML, Element, JsComponent, Style
 from .vdom import ComponentNode, HostNode, Root, TextNode, _gc_paused
 
 __all__ = ["image_preloads", "render_children", "render_head", "render_portals", "render_to_static_markup", "render_to_string"]
@@ -117,6 +117,7 @@ def _children_fast(
             if (
                 type(tag) is not str or tag == PORTAL or tag in RAW_TEXT or tag == "textarea"
                 or (attrs and not _SPECIAL_ATTRS.isdisjoint(attrs))
+                or (attrs and "-" in tag)
             ):
                 _host(node, out, boundaries)
                 continue
@@ -335,8 +336,18 @@ def _host(node: HostNode, out: list[str], boundaries: dict[Any, int] | None = No
         return
     tag = node.type
     out.append("<" + tag)
+    custom = "-" in tag
     for name, value in node.attrs.items():
         if name == RAW_HTML or (static and name.startswith("data-pyreaction-")):
+            continue
+        if custom and type(value) is not str and type(value) is not Style:
+            # A custom element's value as it is (React 19): text and numbers as
+            # attributes, True as an empty one; False, lists and dicts are left to
+            # the live page, which sets them as properties.
+            if value is True:
+                out.append(f" {name}=\"\"")
+            elif type(value) is int or type(value) is float:
+                out.append(f' {name}="{value}"')
             continue
         if name == "value":
             if tag == "textarea" or tag == "select":

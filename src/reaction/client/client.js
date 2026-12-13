@@ -14,9 +14,23 @@
   const pagePath = script.dataset.page || "";
   const leavesPage = (pathname) =>
     pagePath !== "" && pathname.replace(/\/$/, "") !== pagePath.replace(/\/$/, "");
+  // Where the app's static files are served ("/static", or under the app's path).
+  const staticBase = (script.dataset.static || `${base}/static`).replace(/\/$/, "");
 
+  // For scripts and other frameworks on the page: where files are, and a way to
+  // reach Python. emit(element, "pick", {id: 3}) fires a bubbling CustomEvent, so
+  // on_pick on that element or an ancestor runs with e.detail == {"id": 3}.
+  window.pyreaction = Object.freeze({
+    base,
+    static: staticBase,
+    url: (path) => `${staticBase}/${String(path).replace(/^\//, "")}`,
+    emit: (element, name, detail) =>
+      element.dispatchEvent(new CustomEvent(name, { detail, bubbles: true, composed: true })),
+  });
   // Set as DOM properties: they hold live state, which attributes do not.
   const PROPS = new Set(["value", "checked", "selected", "indeterminate", "muted"]);
+  // An element whose contents belong to another script (unmanaged=True in Python).
+  const UNMANAGED = "data-pyreaction-unmanaged";
   // Elements inside <svg> and <math> only draw when created in their namespace.
   const NS = { svg: "http://www.w3.org/2000/svg", math: "http://www.w3.org/1998/Math/MathML" };
   const create = (tag, ns) => (ns ? document.createElementNS(NS[ns], tag) : document.createElement(tag));
@@ -121,8 +135,38 @@
       if (el[name] !== value) el[name] = value;
       return;
     }
+    if (el.localName.includes("-") && (typeof value !== "string" || (el.__props && name in el.__props))) {
+      customProp(el, name, value);
+      return;
+    }
     if (value === null) el.removeAttribute(name);
     else el.setAttribute(name, value);
+  }
+
+  // A custom element's value that is not text, as React 19 passes it: a property when
+  // the element has one ("max-value" is maxValue), or kept on the element until its
+  // definition loads and reads it (objects, as Lit does on upgrade); otherwise an
+  // attribute (true: empty, false: none, objects as JSON).
+  const camel = (name) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  function customProp(el, name, value) {
+    const prop = camel(name);
+    const props = el.__props || (el.__props = {});
+    const defined = customElements.get(el.localName) !== undefined;
+    const isObject = value !== null && typeof value === "object";
+    if (value === null) {
+      if (name in props) el[props[name]] = undefined;
+      delete props[name];
+      el.removeAttribute(name);
+      return;
+    }
+    if (prop in el || (!defined && isObject)) {
+      props[name] = prop;
+      el[prop] = value;
+      return;
+    }
+    delete props[name];
+    if (value === false) el.removeAttribute(name);
+    else el.setAttribute(name, value === true ? "" : isObject ? JSON.stringify(value) : String(value));
   }
 
   function serialize(e) {
@@ -146,6 +190,8 @@
     if (t.multiple && t.selectedOptions) target.values = Array.from(t.selectedOptions, (o) => o.value);
     const data = { type: e.type, target, value: target.value, checked: target.checked };
     for (const k of EVENT_KEYS) if (e[k] !== undefined) data[k] = e[k];
+    // A custom element's own event carries its data in detail (e.detail in Python).
+    if (e instanceof CustomEvent && e.detail !== undefined && e.detail !== null) data.detail = toJson(e.detail);
     if (e.type === "submit" && t.tagName === "FORM") {
       // Pairs, so fields that share a name (checkbox groups) all arrive.
       data.form = Array.from(new FormData(t), ([k, v]) => [k, typeof v === "string" ? v : v.name]);
@@ -602,6 +648,14 @@
         case "x":
           nodes.get(op[1]).data = op[2];
           break;
+        case "+": {
+          // Text that only grew: the added part (a text node, or an element's own text).
+          const node = nodes.get(op[1]);
+          if (node.nodeType === 3) node.appendData(op[2]);
+          else if (node.lastChild && node.lastChild.nodeType === 3) node.lastChild.appendData(op[2]);
+          else node.append(op[2]);
+          break;
+        }
         case "e":
           listen(nodes.get(op[1]), op[2], op[3]);
           break;
@@ -646,7 +700,7 @@
           out.push(c);
           if (c.__js) {
             if (c.__js.slot) walk(c.__js.slot);
-          } else if (c.localName !== "textarea" && !c.hasAttribute("data-pyreaction-raw")) walk(c);
+          } else if (c.localName !== "textarea" && !c.hasAttribute("data-pyreaction-raw") && !c.hasAttribute(UNMANAGED)) walk(c);
         }
       }
     };
@@ -822,9 +876,16 @@
 
   function replace(ops) {
     clearPortals();
+    // Unmanaged elements' contents belong to another script: they move into the
+    // rebuilt page's unmanaged elements of the same tag, in the same order.
+    const kept = Array.from(mount.querySelectorAll(`[${UNMANAGED}]`), (el) => [el.localName, Array.from(el.childNodes)]);
     mount.textContent = "";
     nodes = new Map([[0, mount]]);
     apply(ops);
+    const fresh = mount.querySelectorAll(`[${UNMANAGED}]`);
+    kept.forEach(([tag, children], i) => {
+      if (fresh[i] && fresh[i].localName === tag) fresh[i].append(...children);
+    });
   }
 
   // ---- navigation ----------------------------------------------------------------
