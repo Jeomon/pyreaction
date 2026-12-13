@@ -16,7 +16,9 @@ between minor versions.
   tree, hooks and queues put back) if an event arrives, then rendered again.
 - `postpone()`: leaves a component out of a `prerender` shell, so the static page
   has a hole (the nearest `Suspense` fallback) that the live page fills. On a normal
-  request it does nothing.
+  request it does nothing. `create_app(shells=prerender(app, live=True))` serves
+  the saved pages without rendering them; their live connection adopts the HTML and
+  streams the holes in as updates.
 - Selective hydration: a streamed page goes live as soon as its WebSocket
   connects, not once its slowest `Suspense` boundary has loaded. Sections still
   loading arrive over the connection, so the page takes clicks meanwhile. A

@@ -38,3 +38,19 @@ def test_the_live_page_fills_the_hole():
         root.close()
 
     asyncio.run(main())
+
+
+def test_a_saved_shell_is_served_and_its_holes_fill_over_the_websocket():
+    shells = prerender(Page, live=True)
+    assert "loading user" in shells["/"] and "Ada" not in shells["/"]
+    client = TestClient(create_app(Page, shells=shells))
+    assert client.get("/").text == shells["/"]  # served as saved, not rendered
+    with client.websocket_connect("/_pyreaction/ws?p=/&h=1") as ws:
+        first = ws.receive_json()
+        assert "Ada" not in str(first)  # the page opens as the shell shows it
+        seen = ""
+        for _ in range(5):
+            if "Ada" in seen:
+                break
+            seen += str(ws.receive_json())
+        assert "Ada" in seen  # then the hole fills, as an update

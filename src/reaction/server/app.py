@@ -21,7 +21,7 @@ import re
 import secrets
 import tempfile
 from contextvars import ContextVar
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from html import escape
 from pathlib import Path
 from string import Template
@@ -574,8 +574,15 @@ def create_app(
     compress: bool = UNSET,
     debug: bool = UNSET,
     prerendering: bool = False,
+    shells: Mapping[str, str] | None = None,
 ) -> Starlette:
     """An ASGI app serving ``app`` on every GET path.
+
+    ``shells`` maps paths to pages made ahead by ``prerender(..., live=True)``: a
+    request for one is answered with the saved HTML at once, without rendering. Its
+    live connection renders the same shell, adopts the HTML, and fills the holes
+    ``postpone()`` left as ordinary updates, so the dynamic parts stream in behind
+    a static page.
 
     ``app`` is a component (called with no arguments), an element, or a function
     returning one. ``head`` is raw HTML for the page's <head>. ``static_dir`` is
@@ -787,6 +794,8 @@ def create_app(
             if static_dir is not None:
                 _warn_if_static_shadowed(request.scope, this_app[0], static_path)
         base, path = _app_path(request.scope)
+        if shells and path in shells:
+            return HTMLResponse(shells[path])
         url = path + (f"?{request.url.query}" if request.url.query else "")
         root = new_root(url, request, base)
         handed_off = False
@@ -954,6 +963,8 @@ def create_app(
                 root.attach(send, hydrate=ws.query_params.get("h") == "1")
             else:
                 root = new_root(url, ws, base)
+                # A saved shell's page: render the shell it shows, then fill the holes.
+                root.prerendering = bool(shells and url.partition("?")[0] in shells)
                 plan_render(root, url.partition("?")[0])
                 await root.mount_async()
                 # Load data as the page's HTML did, so this render matches it and the

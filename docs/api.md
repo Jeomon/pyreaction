@@ -52,7 +52,7 @@ explained. Docstrings in the source have the details (`help(reaction.use_state)`
 | `add_transition_type(name)` | name the view transition this update starts |
 | `cache(fn)`, `cache_signal()` | memoise for one page, and know when it closed ([Data](data-and-forms.md#data)) |
 | `browser()` | leave a component to the browser: rendered once the page is live |
-| `postpone()` | leave a component out of a `prerender` shell (a hole showing the `Suspense` fallback); rendered normally on a live request |
+| `postpone()` | leave a component out of a `prerender` shell (a hole showing the `Suspense` fallback); rendered normally on a live request; serve the shells with `create_app(app, shells=prerender(app, live=True))` |
 
 ## Built-in components
 
