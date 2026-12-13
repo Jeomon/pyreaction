@@ -144,22 +144,59 @@ def _slot(kind: Callable[..., T], *args: Any) -> tuple[T, bool]:
     return slot, True
 
 
-class _StateSlot:
-    __slots__ = ("value", "set")
+class _QueuedSlot:
+    """State with a priority queue, as React's update queues. An urgent update
+    changes ``value`` now. A transition update (made inside ``start_transition``)
+    waits in ``queue`` and shows only in the transition's own render, which replays
+    every update in order from ``base``: an urgent render in between never shows
+    half a transition."""
+
+    __slots__ = ("node", "value", "base", "queue")
+
+    def __init__(self, node: ComponentNode, value: Any) -> None:
+        self.node = node
+        self.value = value
+        self.base: Any = None
+        self.queue: list[tuple[bool, Callable[[Any], Any]]] | None = None
+
+    def _replay(self) -> Any:
+        value = self.base
+        for _, fn in self.queue or ():
+            value = fn(value)
+        return value
+
+    def update(self, fn: Callable[[Any], Any], low: bool) -> None:
+        root = self.node.root
+        if low and root.defers(self.node):
+            if self.queue is None:
+                self.base, self.queue = self.value, []
+            before = self._replay()
+            self.queue.append((True, fn))
+            if not same(self._replay(), before):
+                root.schedule(self.node, True)
+            return
+        value = fn(self.value)
+        if self.queue is not None:
+            self.queue.append((False, fn))
+        if not same(value, self.value):
+            self.value = value
+            root.schedule(self.node)
+
+    def read(self) -> Any:
+        if self.queue is not None and self.node.root.in_low_turn(self.node):
+            self.value, self.queue = self._replay(), None
+        return self.value
+
+
+class _StateSlot(_QueuedSlot):
+    __slots__ = ("set",)
 
     def __init__(self, node: ComponentNode, initial: Any) -> None:
-        self.value = initial() if callable(initial) else initial
+        super().__init__(node, initial() if callable(initial) else initial)
 
         def set_state(new: Any) -> None:
             low = IN_TRANSITION.get()
-
-            def apply() -> None:
-                value = new(self.value) if callable(new) else new
-                if not same(value, self.value):
-                    self.value = value
-                    node.root.schedule(node, low)
-
-            node.root.call(apply)
+            node.root.call(lambda: self.update(new if callable(new) else (lambda _: new), low))
 
         self.set = set_state
 
@@ -167,26 +204,19 @@ class _StateSlot:
 def use_state(initial: T | Callable[[], T]) -> tuple[T, Callable[[T | Callable[[T], T]], None]]:
     """``value, set_value = use_state(0)``. ``set_value`` takes a value or ``lambda prev: ...``."""
     slot, _ = _slot(_StateSlot, initial)
-    return slot.value, slot.set
+    return slot.read(), slot.set
 
 
-class _ReducerSlot:
-    __slots__ = ("value", "reducer", "dispatch")
+class _ReducerSlot(_QueuedSlot):
+    __slots__ = ("reducer", "dispatch")
 
     def __init__(self, node: ComponentNode, reducer: Callable[[Any, Any], Any], initial: Any) -> None:
-        self.value = initial
+        super().__init__(node, initial)
         self.reducer = reducer
 
         def dispatch(action: Any) -> None:
             low = IN_TRANSITION.get()
-
-            def apply() -> None:
-                value = self.reducer(self.value, action)
-                if not same(value, self.value):
-                    self.value = value
-                    node.root.schedule(node, low)
-
-            node.root.call(apply)
+            node.root.call(lambda: self.update(lambda state: self.reducer(state, action), low))
 
         self.dispatch = dispatch
 
@@ -195,7 +225,7 @@ def use_reducer(reducer: Callable[[T, Any], T], initial: T) -> tuple[T, Callable
     """``state, dispatch = use_reducer(reducer, initial)``."""
     slot, _ = _slot(_ReducerSlot, reducer, initial)
     slot.reducer = reducer
-    return slot.value, slot.dispatch
+    return slot.read(), slot.dispatch
 
 
 class Ref(Generic[T]):

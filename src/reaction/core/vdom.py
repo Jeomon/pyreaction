@@ -1375,19 +1375,27 @@ class Root:
         value catching up): on a live page it renders in a later pass than the urgent
         updates waiting with it, so those reach the browser first, as React's
         transition lane. Before the page is live everything renders now."""
-        if node.dirty or not node.mounted:
+        if not node.mounted:
             return
-        if not low and self._hidden and self._sink is not None and self._in_hidden(node.parent):
+        if not low and not node.dirty and self._hidden and self._sink is not None and self._in_hidden(node.parent):
             low = True  # inside a hidden Activity: after everything on screen
-        if low and self._sink is not None and self._loop is not None:
+        if low and self.defers(node):
+            # Queued even if the node is dirty already: that urgent render leaves
+            # the transition's updates for this later one.
             if node not in self._low:
                 self._low[node] = None
                 self.request_flush()
             return
-        self._low.pop(node, None)
+        if node.dirty:
+            return
         node.dirty = True
         heapq.heappush(self._dirty, (node.depth, next(self._seq), node))
         self.request_flush()
+
+    def defers(self, node: ComponentNode) -> bool:
+        """Whether low-priority updates wait for a later pass (a live page); before
+        that everything renders now."""
+        return self._sink is not None and self._loop is not None
 
     def set_hidden(self, node: ComponentNode, hidden: bool) -> None:
         """An Activity boundary hid or showed (Activity calls this while rendering)."""
