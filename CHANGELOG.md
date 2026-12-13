@@ -21,6 +21,8 @@ between minor versions.
   mount, memory per open page, and how soon an urgent update goes out during a
   long transition. New `benchmarks/load.py` (concurrent pages on a real server) and
   `benchmarks/reconnect.py` (a `reaction dev` restart).
+  The urgent-update case now includes the same 10,000 rows through
+  `VirtualList`, and the long-lists docs say when to use it.
 - `postpone()`: leaves a component out of a `prerender` shell, so the static page
   has a hole (the nearest `Suspense` fallback) that the live page fills. On a normal
   request it does nothing. `create_app(shells=prerender(app, live=True))` serves

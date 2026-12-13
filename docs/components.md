@@ -47,6 +47,12 @@ Rows have a fixed `row_height`; the list is a scrolling box `height` pixels tall
 and other props go on it. Rows scrolled out are unmounted, so keep their state
 above the list.
 
+Use it for any list longer than a few hundred rows. Besides the first HTML and
+memory, it keeps updates quick: a transition that reorders 10,000 plain rows is
+one component's work, which nothing can interrupt, so an urgent update waits
+for it; through `VirtualList` the same change touches only the rows in view
+(`benchmarks/bench.py` measures both).
+
 ## Errors
 
 ```python

@@ -18,7 +18,7 @@ import random
 import time
 import tracemalloc
 
-from reaction import Root, component, html, memo, use_page_store, use_state, use_store
+from reaction import Root, VirtualList, component, html, memo, use_page_store, use_state, use_store
 from reaction.core.hooks import IN_TRANSITION
 from reaction.core.ssr import render_to_string
 from reaction.server.app import _dumps  # what the server sends with: orjson when installed
@@ -123,6 +123,16 @@ def Header():
 def Mixed():
     """An urgent part (the header) beside a list of many small components."""
     return html.div(Header(), html.ul([Counter(i, key=i) for i in range(BIG)]))
+
+
+@component
+def VirtualTable():
+    """The same 10,000 rows, through VirtualList: only those in view render."""
+    rows, set_rows = use_state([(i, f"row {i}") for i in range(ROWS)])
+    selected, set_selected = use_state(-1)
+    setters.update(rows=set_rows, selected=set_selected)
+    return VirtualList(rows, lambda row, i: Row(row[0], row[1], row[0] == selected), row_height=24, height=600,
+                       key=lambda row: row[0])
 
 
 def shuffle_rows():
@@ -281,6 +291,7 @@ def more():
     shapes = (
         ("one component, 10,000 rows", Table, shuffle_rows, lambda: setters["selected"](5)),
         (f"{BIG:,} small components", Mixed, bump_all, lambda: header["set"](1)),
+        ("10,000 rows in a VirtualList", VirtualTable, shuffle_rows, lambda: setters["selected"](5)),
     )
     for name, make, transition, urgent in shapes:
         for draft in (False, True):
