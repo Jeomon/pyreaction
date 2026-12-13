@@ -934,6 +934,8 @@ class Root:
         # slice of it is running now; how long the last low-priority pass took; and
         # how many drafts were thrown away.
         self._draft: _Draft | None = None
+        # Rendering a static shell with prerender(): postpone() leaves holes.
+        self.prerendering = False
         self._in_slice = False
         self._last_low = 0.0
         self.draft_aborts = 0

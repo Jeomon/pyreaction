@@ -9,6 +9,14 @@ between minor versions.
 
 ### Added
 
+- Interruptible transition renders: `use_state` and `use_reducer` queue updates by
+  priority, so an urgent render skips a pending transition update and the
+  transition replays it in order. After a transition pass over 5 ms, the next one
+  renders as a draft in slices, held back from the browser and thrown away (the
+  tree, hooks and queues put back) if an event arrives, then rendered again.
+- `postpone()`: leaves a component out of a `prerender` shell, so the static page
+  has a hole (the nearest `Suspense` fallback) that the live page fills. On a normal
+  request it does nothing.
 - Selective hydration: a streamed page goes live as soon as its WebSocket
   connects, not once its slowest `Suspense` boundary has loaded. Sections still
   loading arrive over the connection, so the page takes clicks meanwhile. A

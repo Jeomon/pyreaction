@@ -573,6 +573,7 @@ def create_app(
     max_handoffs: int = UNSET,
     compress: bool = UNSET,
     debug: bool = UNSET,
+    prerendering: bool = False,
 ) -> Starlette:
     """An ASGI app serving ``app`` on every GET path.
 
@@ -662,6 +663,7 @@ def create_app(
             ops=False,  # a browser that connects gets a snapshot, not the mount's operations
             mount=False,
         )
+        root.prerendering = prerendering
         return root
 
     # How long each path's last first-HTML render took (seconds), so one known to be
@@ -1482,7 +1484,7 @@ def prerender(
     :func:`create_app` (``title``, ``head``, ``stylesheets``, ``data_timeout``...).
     Call it outside an event loop (in async code, run it in a thread).
     """
-    asgi = create_app(app, stream=False, **{"handoff_timeout": 0, **options})
+    asgi = create_app(app, stream=False, prerendering=True, **{"handoff_timeout": 0, **options})
     # The client script, and its preload in <head>: a static page has neither.
     script = re.compile(
         r'<script src="[^"]*/client\.js(\?[^"]*)?"[^>]*></script>\n?'

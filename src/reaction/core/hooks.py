@@ -859,6 +859,23 @@ def browser(reason: str | None = None) -> None:
         raise BrowserOnly(reason)
 
 
+class Postponed(BrowserOnly):
+    """Raised by :func:`postpone` while a prerender makes the page's shell."""
+
+
+def postpone(reason: str | None = None) -> None:
+    """Leave this component out of a prerendered shell, as React's ``postpone``.
+
+    Called at the top of a component, it stops the render only while
+    :func:`prerender` makes the static shell: the nearest :class:`Suspense` shows
+    its fallback there (a hole in the page), and the component renders once the
+    page is live. On a normal request it does nothing: the component renders and
+    streams as usual. Use it for the dynamic parts of an otherwise static page
+    (the signed-in user, a cart count). ``reason`` documents why."""
+    if _current().root.prerendering and not _current().root.live:
+        raise Postponed(reason)
+
+
 class AsyncState(Generic[T]):
     """What :func:`use_async` returns: ``.loading``, ``.value``, ``.error`` and ``.reload()``."""
 
