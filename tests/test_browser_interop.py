@@ -1,9 +1,13 @@
 """In a real browser: appended text, custom elements' properties and events, an
 unmanaged element another script fills, and window.pyreaction."""
+import pytest
+
 from reaction import component, html, use_state
 from reaction.testing import serve
 
 from .test_browser import open_page
+
+pytestmark = pytest.mark.browser
 
 # A custom element as Lit or Shoelace would write it: data as properties, its own events.
 DEFINE = """

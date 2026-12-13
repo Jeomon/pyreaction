@@ -1584,13 +1584,13 @@ class Root:
     def _keep_effect_result(self, slot: EffectSlot, result: Any) -> None:
         if not slot.node.mounted:
             # Unmounted while the effect ran in a thread: clean up at once.
-            if inspect.iscoroutine(result):
+            if asyncio.iscoroutine(result):
                 result.close()
             elif callable(result):
                 slot.cleanup = result
                 self._cleanup(slot)
             return
-        if inspect.iscoroutine(result):
+        if asyncio.iscoroutine(result):
             task = self.spawn(result)
             slot.cleanup = task.cancel
         elif callable(result):
@@ -1753,7 +1753,7 @@ class Root:
             error: BaseException | None
             try:
                 result, error = fn(*args), None
-                if inspect.iscoroutine(result):
+                if asyncio.iscoroutine(result):
                     result.close()
                     result, error = None, RuntimeError("async work needs a running event loop")
             except Exception as exc:
@@ -1771,7 +1771,7 @@ class Root:
                     result = fn(*args)
                 else:
                     result = await asyncio.to_thread(fn, *args)
-                if inspect.iscoroutine(result):
+                if asyncio.iscoroutine(result):
                     result = await result
                 error = None
             except asyncio.CancelledError:
@@ -1935,7 +1935,7 @@ class Root:
                     except Exception as exc:
                         self.report(exc, f"the {name!r} handler")
                         continue
-                    if inspect.iscoroutine(result):
+                    if asyncio.iscoroutine(result):
                         task = self.spawn(result)
                         self._pending.add(task)
                         task.add_done_callback(self._pending.discard)
@@ -2000,7 +2000,7 @@ class Root:
                         result = call()
                     finally:
                         _handling.seq = None
-                    if not inspect.iscoroutine(result):
+                    if not asyncio.iscoroutine(result):
                         loop.call_soon_threadsafe(self._ack, seq)
                     return result
 
@@ -2045,7 +2045,7 @@ class Root:
                 except Exception as exc:
                     self.report(exc, f"the {name!r} handler")
                     continue
-                if inspect.iscoroutine(result):
+                if asyncio.iscoroutine(result):
                     task = self.spawn(result)
                     self._pending.add(task)
                     task.add_done_callback(self._pending.discard)
@@ -2130,7 +2130,7 @@ class Root:
         # "#ping" keeps proxies from closing an idle connection; nothing to do.
 
     def _after_handler(self, seq: int, result: Any) -> asyncio.Task[Any] | None:
-        if inspect.iscoroutine(result):
+        if asyncio.iscoroutine(result):
             task = self.spawn(result)
             self._pending.add(task)
             task.add_done_callback(self._pending.discard)

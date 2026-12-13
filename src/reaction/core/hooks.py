@@ -602,7 +602,7 @@ def use(resource: Any) -> Any:
 
         root.when_done(resource, ready)
         raise Suspended(resource)
-    if inspect.iscoroutine(resource):
+    if asyncio.iscoroutine(resource):
         resource.close()
         raise TypeError("use() needs a task, not a coroutine: wrap the async function with cache(), or use use_data()")
     raise TypeError(f"use() takes a context or an asyncio task or future, not {type(resource).__name__}")
