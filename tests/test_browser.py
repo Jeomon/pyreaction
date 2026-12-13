@@ -941,6 +941,9 @@ def test_many_and_nested_streamed_boundaries_swap_in_chrome(page):
 
     with serve(App) as server:
         open_page(page, server)
+        # The page goes live once its socket connects; sections still loading then
+        # arrive over it, so wait for all of them.
+        page.wait_for_function("document.querySelectorAll('.loaded').length === 10")
         texts = page.eval_on_selector_all(".loaded", "els => els.map(e => e.textContent)")
         assert sorted(texts) == sorted([f"part {i}" for i in range(8)] + ["outer done", "inner done"])
         assert "loading" not in page.text_content("main")
@@ -1019,8 +1022,11 @@ def test_a_boundarys_stylesheet_arrives_with_it_and_styles_it_on_reveal_in_chrom
     """)
     with serve(App, static_dir=tmp_path) as server:
         open_page(page, server)
+        # The page goes live before the chart's data loads (selective hydration), so
+        # the chart arrives over the connection; it must still be styled on arrival.
+        page.wait_for_selector(".chart")
         seen = page.evaluate("window.__seen")
-        assert seen == {"color": "rgb(0, 128, 0)", "live": False}, "styled when it appeared, before the stream ended"
+        assert seen == {"color": "rgb(0, 128, 0)", "live": True}, "styled when it appeared"
         assert page.get_attribute("#pyreaction-root", "data-hydration") == "adopted"
         page.wait_for_timeout(300)  # the live <head> update, if any
         assert page.evaluate("document.querySelectorAll('link[href$=\"chart.css\"]').length") == 1, "not added twice"
@@ -1171,3 +1177,40 @@ def test_a_refs_focus_from_a_handler_moves_the_focus_in_chrome(page):
         assert focused, "the focus event reached the server"
         page.eval_on_selector("#away", "e => e.click()")  # a click that leaves the focus in the box
         page.wait_for_function("document.activeElement.id !== 'box'", timeout=2000)
+
+
+def test_a_streamed_page_is_interactive_before_its_slow_section_loads_in_chrome(page):
+    """Selective hydration: the page goes live as soon as its socket connects, not
+    when the slowest Suspense boundary has loaded. A click works while a section is
+    still loading; the section then arrives over the connection, its data loaded once."""
+    loads = []
+
+    @component
+    def Slow():
+        async def load():
+            loads.append(1)
+            await asyncio.sleep(2.0)
+            return "loaded"
+
+        return html.p(use_data(load), id="slow")
+
+    @component
+    def App():
+        n, set_n = use_state(0)
+        return html.main(
+            Suspense(Slow(), fallback=html.p("loading", id="fallback")),
+            html.button(f"n={n}", id="inc", on_click=lambda: set_n(n + 1)),
+        )
+
+    with serve(App) as server:
+        start = time.monotonic()
+        page.goto(server.url)
+        page.wait_for_selector(server.READY)
+        page.click("#inc")
+        page.wait_for_function("document.querySelector('#inc').textContent === 'n=1'")
+        assert time.monotonic() - start < 1.5, "the click worked before the 2 s section loaded"
+        assert page.query_selector("#fallback") is not None
+        page.wait_for_selector("#slow")
+        assert page.text_content("#slow") == "loaded" and loads == [1]
+        assert page.query_selector("#fallback") is None
+        assert page.get_attribute("#pyreaction-root", "data-hydration") == "adopted"

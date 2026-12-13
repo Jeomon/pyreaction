@@ -138,6 +138,7 @@ async def _stream_page(
     hand_off: tuple[Callable[[], None], Callable[[], None]] | None = None,
     head_sent: set[str] | None = None,
     early_socket: str = "",
+    claimed: asyncio.Future[None] | None = None,
 ) -> AsyncIterator[str]:
     """The page in pieces: the shell with Suspense fallbacks at once, then each
     boundary's content as its data arrives, then the client script.
@@ -148,6 +149,14 @@ async def _stream_page(
     holds it until ``finish`` runs, at the end of the stream, when the render is the
     page the browser has. ``abandon`` runs instead when the stream stops early.
 
+    ``claimed`` is set when that connection arrives: the page goes live then, not
+    once the slowest boundary loads, as React hydrates a streamed page while the
+    rest is still coming. Every boundary not sent yet goes out as it is now (its
+    fallback, and whatever already rendered inside), so the browser's page is the
+    render; the render is handed over, the client script follows, and boundaries
+    still loading arrive over the connection as ordinary updates. A browser
+    without JavaScript never connects and gets every boundary in the HTML.
+
     ``head_sent`` is the shell's <head> tags. Tags a boundary adds later (a
     stylesheet it preinits, an image it preloads, Head tags) go out with its chunk,
     for the swap script to move into <head> (and wait for stylesheets) before the
@@ -156,16 +165,20 @@ async def _stream_page(
     handed_off = False
     try:
         yield parts[0] + _SWAP + early_socket
+        watch: set[asyncio.Future[Any]] = {claimed} if claimed is not None else set()
         while waiting:
             remaining = deadline - loop.time()
             pending = set(root._pending)
             if remaining <= 0 or not pending:
                 break
-            await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(pending | watch, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             await asyncio.sleep(0)  # let the loaded data's state updates land
             await root.off_loop(root._render_dirty)  # as large as the page can be
+            taken = claimed is not None and claimed.done()
             by_number = {n: node for node, n in boundaries.items()}
-            ready = sorted(n for n in waiting if by_number[n].mounted and not by_number[n].waiting)
+            ready = sorted(
+                n for n in waiting if by_number[n].mounted and (taken or not by_number[n].waiting)
+            )
             done: set[Any] = set()
             chunks = []
             for n in ready:
@@ -195,6 +208,8 @@ async def _stream_page(
                         chunks.append("<script>__prHead();document.currentScript.remove()</script>\n")
             if chunks:
                 yield "".join(chunks)
+            if taken:
+                break  # live from here: the rest arrives over the connection
         if hand_off is not None:
             hand_off[0]()
             handed_off = True
@@ -405,7 +420,7 @@ def _parse_frame(frame: bytes) -> tuple[dict[str, Any], bytes] | None:
 class _Handoff:
     """A first-HTML render kept for its page's live connection (see ``handoff_timeout``)."""
 
-    __slots__ = ("root", "timer", "loop", "cookie", "url", "base", "ready")
+    __slots__ = ("root", "timer", "loop", "cookie", "url", "base", "ready", "claimed")
 
     def __init__(
         self, root: Root, timer: asyncio.TimerHandle | None, loop: asyncio.AbstractEventLoop,
@@ -421,6 +436,9 @@ class _Handoff:
         # page, at the end of the stream for a streamed one (True), or False when the
         # stream stopped early and the render is gone.
         self.ready: asyncio.Future[bool] = loop.create_future()
+        # Set by the page's live connection when it arrives while the page streams:
+        # the stream then hands the render over at its next step instead of at its end.
+        self.claimed: asyncio.Future[None] = loop.create_future()
 
 
 class _Uploads:
@@ -712,8 +730,13 @@ def create_app(
         if entry is None:
             return None
         if not entry.ready.done():
-            # Opened while its page was still streaming (to save the handshake):
-            # wait for the stream to end, when the render is the page's HTML.
+            # Opened while its page was still streaming (from the shell, to save the
+            # handshake): if it is for that browser and URL, ask the stream to hand
+            # the render over now, and wait until the page it sent is the render.
+            if (entry.cookie, entry.url, entry.base) != (ws.headers.get("cookie"), url, base):
+                return None  # not that page's browser: the stream keeps its render
+            if not entry.claimed.done():
+                entry.claimed.set_result(None)
             try:
                 await asyncio.wait_for(asyncio.shield(entry.ready), data_timeout + 5)
             except TimeoutError:
@@ -828,7 +851,10 @@ def create_app(
                 )
                 early = _early_socket(request.scope.get(_SCRIPT_BASE, root_path + prefix) + "/ws", url, base, token)
             return StreamingResponse(
-                _stream_page(root, parts, boundaries, waiting, deadline, stream_handoff, set(head_parts), early),
+                _stream_page(
+                    root, parts, boundaries, waiting, deadline, stream_handoff, set(head_parts), early,
+                    entry.claimed if token else None,
+                ),
                 media_type="text/html",
                 status_code=status,
                 headers=root.headers,

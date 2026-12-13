@@ -272,9 +272,33 @@ def Suspense(*children: Any, fallback: Any = None) -> Any:
 @component
 def Activity(*children: Any, mode: str = "visible") -> Element:
     """Hide ``children`` (``mode="hidden"``) without unmounting them, so their state
-    is kept for when they show again: tabs, wizards, a closed side panel."""
+    is kept for when they show again: tabs, wizards, a closed side panel.
+
+    As React's ``<Activity>``: while hidden, the effects inside are cleaned up (set
+    up again when shown) and updates inside render after everything on screen.
+    Hidden content is not in the server's HTML; it renders once the page is live,
+    so it is ready when shown."""
+    last: Ref[Any] = use_ref(None)  # the children last rendered inside
+    node = CURRENT.get()
+    assert node is not None
     hidden = mode == "hidden"
+    root = node.root
+    root.set_hidden(node, hidden)
+    if hidden and not root.live:
+        root.on_live(node, lambda: root.schedule(node, True))
+        return html.div(hidden=True)
+    if hidden and last.current is not None and not root.in_low_turn(node) and not _same_children(children, last.current):
+        # A render above passed new children: they render in this Activity's own
+        # low-priority turn, after what is on screen. Until then the elements from
+        # last time stand in, which the reconciler skips as unchanged.
+        root.schedule(node, True)
+        children = last.current
+    last.current = children
     return html.div(*children, hidden=hidden, style=None if hidden else "display:contents")
+
+
+def _same_children(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
+    return len(a) == len(b) and all(x is y for x, y in zip(a, b))
 
 
 @component

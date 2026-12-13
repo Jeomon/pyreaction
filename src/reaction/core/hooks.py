@@ -250,7 +250,7 @@ def use_callback(fn: T, deps: Sequence[Any] | None = None) -> T:
 
 
 class EffectSlot:
-    __slots__ = ("node", "fn", "deps", "cleanup", "ran", "before")
+    __slots__ = ("node", "fn", "deps", "cleanup", "ran", "before", "disconnected")
 
     def __init__(self, node: ComponentNode) -> None:
         self.node = node
@@ -261,6 +261,9 @@ class EffectSlot:
         # (fn, deps) before this render queued it: a render that is thrown away and
         # run again (it set its own state) puts them back, so the rerun decides.
         self.before: tuple[Any, Any] = (None, None)
+        # Cleaned up (or never set up) because it is inside a hidden Activity: set up
+        # again when the Activity shows.
+        self.disconnected = False
 
 
 def use_effect(fn: Callable[[], Any], deps: Sequence[Any] | None = None) -> None:

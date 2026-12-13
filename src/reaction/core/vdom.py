@@ -214,7 +214,7 @@ class ComponentNode:
         "type", "key", "parent", "root", "element", "depth", "children", "hooks",
         "hook_index", "pending_effects", "dirty", "mounted", "value", "subscribers",
         "subscriptions", "catch", "suspend", "waiting", "hook_count", "strict", "profile", "view_transition",
-        "memo",
+        "memo", "hidden",
     )
 
     def __init__(self, root: Root, element: Element, key: Any, parent: Any) -> None:
@@ -250,6 +250,9 @@ class ComponentNode:
         self.profile: tuple[Any, Callable[..., Any]] | None = None
         # Set by ViewTransition: updates under it are animated by the browser.
         self.view_transition = False
+        # Set by Activity in mode="hidden": effects below are disconnected and
+        # updates below render at low priority.
+        self.hidden = False
 
     @property
     def name(self) -> str:
@@ -784,6 +787,13 @@ class Root:
         # ones to go out, in order; and whether their turn is scheduled.
         self._low: dict[ComponentNode, None] = {}
         self._low_scheduled = False
+        # Hidden Activity boundaries mounted now (while none, nothing looks up for
+        # one), and those whose visibility changed in this pass: their effects are
+        # disconnected or set up again after the pass's own effects.
+        self._hidden = 0
+        self._visibility: list[ComponentNode] = []
+        # Nodes rendering in their low-priority turn this pass (see in_low_turn).
+        self._promoted: set[ComponentNode] = set()
         self._seq = itertools.count()
         self._effects: list[EffectSlot] = []
         self._flush_scheduled = False
@@ -982,7 +992,12 @@ class Root:
         if self._queue is None:
             self._queue = asyncio.Queue()
             self.spawn(self._work())
-        self._render_dirty()
+        if not (hydrate and self._html_matches):
+            self._render_dirty()
+        # Else the browser's page is this tree as rendered: it is adopted as it is
+        # first, and updates that arrived meanwhile (data a streamed boundary was
+        # loading) follow as ordinary operations, instead of making the browser
+        # check every node against a tree that has changed since.
         self._sink = sink
         self._emit = True  # a browser from here on: it reads what changes
         self._send_tree("hydrate" if hydrate else "replace")
@@ -1278,6 +1293,8 @@ class Root:
         transition lane. Before the page is live everything renders now."""
         if node.dirty or not node.mounted:
             return
+        if not low and self._hidden and self._sink is not None and self._in_hidden(node.parent):
+            low = True  # inside a hidden Activity: after everything on screen
         if low and self._sink is not None and self._loop is not None:
             if node not in self._low:
                 self._low[node] = None
@@ -1288,11 +1305,94 @@ class Root:
         heapq.heappush(self._dirty, (node.depth, next(self._seq), node))
         self.request_flush()
 
+    def set_hidden(self, node: ComponentNode, hidden: bool) -> None:
+        """An Activity boundary hid or showed (Activity calls this while rendering)."""
+        if node.hidden == hidden:
+            return
+        node.hidden = hidden
+        self._hidden += 1 if hidden else -1
+        self._visibility.append(node)
+
+    def in_low_turn(self, node: ComponentNode) -> bool:
+        """Whether ``node`` is rendering in its low-priority turn, not because of an
+        urgent update (a hidden Activity takes its new children only then)."""
+        return node in self._promoted
+
+    def _in_hidden(self, node: Any) -> bool:
+        while node is not None:
+            if type(node) is ComponentNode and node.hidden:
+                return True
+            node = node.parent
+        return False
+
+    @staticmethod
+    def _effect_slots(top: Any, children_first: bool = False) -> list[EffectSlot]:
+        """The effects below ``top``, not below a nested hidden Activity; parents
+        before children (as React disconnects them) or children first (as it sets
+        them up)."""
+        out: list[EffectSlot] = []
+
+        def own(node: ComponentNode) -> None:
+            out.extend(slot for slot in node.hooks if type(slot) is EffectSlot)
+
+        def walk(node: Any) -> None:
+            for child in node.children:
+                kind = type(child)
+                if kind is ComponentNode:
+                    if child.hidden:
+                        continue
+                    if not children_first:
+                        own(child)
+                    walk(child)
+                    if children_first:
+                        own(child)
+                elif kind is HostNode:
+                    walk(child)
+
+        walk(top)
+        return out
+
+    def _runnable(self, slot: EffectSlot) -> bool:
+        """Whether a queued effect runs now: its component is mounted and not inside
+        a hidden Activity (there it waits, disconnected, until the Activity shows)."""
+        if not slot.node.mounted:
+            return False
+        if self._hidden and self._in_hidden(slot.node):
+            if not slot.disconnected:
+                slot.disconnected = True
+                self._cleanup(slot)  # its last setup goes now, as hiding does
+            return False
+        slot.disconnected = False
+        return True
+
+    def _visibility_effects(self, nodes: list[ComponentNode]) -> list[tuple[EffectSlot, Any]]:
+        """Disconnect the effects of Activity boundaries that hid (their cleanups
+        run now), and return the effects to set up again for those that showed."""
+        reveal: list[tuple[EffectSlot, Any]] = []
+        for node in nodes:
+            if not node.mounted:
+                continue
+            if node.hidden:
+                for slot in self._effect_slots(node):
+                    if slot.fn is not None and not slot.disconnected:
+                        slot.disconnected = True
+                        self._cleanup(slot)
+            elif not self._in_hidden(node.parent):
+                reveal.extend((slot, slot.fn) for slot in self._effect_slots(node, True) if slot.disconnected)
+        return reveal
+
     def _promote_low(self) -> None:
         """The low-priority updates' turn: they render as ordinary ones now."""
         low, self._low = self._low, {}
+        # Straight into the queue: schedule() would send a node inside a hidden
+        # Activity back to the low-priority queue.
+        self._promoted.update(low)
         for node in low:
-            self.schedule(node)
+            if not node.dirty and node.mounted:
+                node.dirty = True
+                heapq.heappush(self._dirty, (node.depth, next(self._seq), node))
+        if low:
+            self.request_flush()
 
     def request_flush(self) -> None:
         """Send what is pending at the end of this event-loop tick."""
@@ -1357,6 +1457,7 @@ class Root:
                 self._last_render = time.perf_counter() - start
         finally:
             self._flushing = False
+            self._promoted.clear()
         self._report_profiles()
 
     def _render_all_dirty(self) -> None:
@@ -1535,20 +1636,26 @@ class Root:
         # later renders replace it before a queued batch runs.
         effects = [(slot, slot.fn) for slot in self._effects]
         self._effects = []
-        if not effects:
+        visibility, self._visibility = self._visibility, []
+        if not effects and not visibility:
             return
         if self._queue is not None:
-            self._queue.put_nowait(("effects", effects))
+            if effects:
+                self._queue.put_nowait(("effects", effects))
+            if visibility:
+                self._queue.put_nowait(("visibility", visibility))
             return
         token = ACTIVE_ROOT.set(self)
         try:
             self._run_effects_now(effects)
+            if visibility:
+                self._run_effects_now(self._visibility_effects(visibility))
         finally:
             ACTIVE_ROOT.reset(token)
 
     def _run_effects_now(self, effects: list[tuple[EffectSlot, Any]]) -> None:
         for slot, fn in effects:
-            if not slot.node.mounted:
+            if not self._runnable(slot):
                 continue
             self._cleanup(slot)
             try:
@@ -1608,7 +1715,7 @@ class Root:
                 continue
             slot, fn = effects[i]
             i += 1
-            if not slot.node.mounted:
+            if not self._runnable(slot):
                 continue
             self._cleanup(slot)
             try:
@@ -1624,7 +1731,7 @@ class Root:
         """Plain effects in one worker-thread hop, not one each (a hop costs more than
         most effects). As React does, every cleanup runs first, then every setup;
         results are kept here on the loop, where a returned coroutine becomes a task."""
-        live = [(slot, fn) for slot, fn in effects if slot.node.mounted]
+        live = [(slot, fn) for slot, fn in effects if self._runnable(slot)]
         if not live:
             return
         for slot, _ in live:
@@ -1695,6 +1802,8 @@ class Root:
                     await self._dispatch_async(*job)
                 elif kind == "batch":
                     await self._dispatch_batch(*job)
+                elif kind == "visibility":
+                    await self._run_effects_async(self._visibility_effects(job))
                 else:
                     await self._run_effects_async(job)
                 await self.idle()
@@ -2715,6 +2824,9 @@ class Root:
 
     def _unmount_component(self, node: ComponentNode, emit: bool) -> None:
         node.mounted = False
+        if node.hidden:
+            node.hidden = False
+            self._hidden -= 1
         if self._low:
             self._low.pop(node, None)
         if node.view_transition:

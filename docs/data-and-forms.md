@@ -24,7 +24,9 @@ goes to the nearest `ErrorBoundary`.
 The server waits for data (up to `data_timeout`, 5 seconds by default) before
 sending a page's first HTML, so the page arrives complete. Data inside a
 `Suspense` boundary does not hold the page back: the HTML goes out with the
-fallback, and the content follows in the same response when ready.
+fallback, and the content follows in the same response when ready. The page goes
+live, and takes clicks, before the slowest section has loaded: sections still
+loading when its connection opens arrive over it instead.
 
 `@cache` memoises a function for one page, as React's `cache` does for one
 request; `cache_signal()` says when the page has closed. `browser()` at the top

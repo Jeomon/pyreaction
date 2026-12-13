@@ -7,8 +7,27 @@ between minor versions.
 
 ## [Unreleased]
 
+### Added
+
+- Selective hydration: a streamed page goes live as soon as its WebSocket
+  connects, not once its slowest `Suspense` boundary has loaded. Sections still
+  loading arrive over the connection, so the page takes clicks meanwhile. A
+  browser without JavaScript still gets every section in the HTML.
+- `Activity` as React's: while hidden, the effects inside are cleaned up (and set
+  up again when shown), updates inside render after everything on screen, and
+  hidden content is left out of the server's HTML and rendered once the page is live.
+- Custom elements (tags with a dash) get values as they are, set as properties for
+  lists, dicts and booleans, and their events by the name written
+  (`on_sl_change` listens to `sl-change`); a `CustomEvent`'s `detail` arrives as
+  `e.detail`. `unmanaged=True` leaves an element's contents to another library.
+  `window.pyreaction` gives scripts `static`, `url()` and `emit()`.
+- A live page whose renders are slow renders them in a worker thread; updates from
+  transitions and `use_deferred_value` go out after the urgent ones.
+
 ### Changed
 
+- On a custom element, `on_change` listens to its own `change` event (not `input`),
+  and values are no longer turned into text in Python.
 - A page's first render (and its HTML) runs in a worker thread when `threaded`, so
   a large page no longer holds up the other pages on the event loop: while a
   10,000-row page renders, the loop's longest pause drops from about 67 ms to
@@ -18,6 +37,10 @@ between minor versions.
 
 ### Performance
 
+- Text that only grew (a reply streamed token by token) is sent as the added part:
+  a 20 KiB reply in 5,000 tokens sends 0.2 MiB instead of 47.9 MiB.
+- Moves and inserts in long lists sync only the changed middle: on 10,000 rows,
+  inserting at the top takes 11.5 ms instead of 16.7 ms, shuffling 19 ms instead of 24.5 ms.
 - A mounted page no longer keeps the elements it rendered: each HTML node keeps
   its attributes, events and children, and a serial number to recognise an
   unchanged element. A 10,000-row page holds about 16.2 MB on the server, from

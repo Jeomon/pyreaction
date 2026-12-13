@@ -34,8 +34,9 @@ The package is `pyreaction`, the import is `reaction`, and the command is
 
 - **Server-rendered first**
   Every URL returns real HTML with its data in it, good for search engines and slow
-  devices. Suspense content streams into the same response, and the live page
-  adopts the HTML instead of redrawing it.
+  devices. Suspense content streams into the same response, the live page adopts
+  the HTML instead of redrawing it, and it takes clicks before the slowest section
+  has loaded.
 
 - **Small updates**
   The server diffs the tree and sends only DOM operations, such as "set the text of

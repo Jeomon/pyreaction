@@ -29,7 +29,10 @@ Activity(Settings(), mode="hidden" if tab != "settings" else "visible")
 `portal` renders children elsewhere in the page (modals and toasts that must
 escape `overflow: hidden`), with state, context and events working as if they
 were in place, in the server's HTML too. `Activity` hides children without
-unmounting them, so their state survives.
+unmounting them, so their state survives. As in React, while hidden their effects
+are cleaned up (and set up again when shown), updates inside render after
+everything on screen, and hidden content is not in the server's HTML: it renders
+once the page is live, so it is ready when shown.
 
 ## Long lists
 

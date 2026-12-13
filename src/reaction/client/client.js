@@ -961,6 +961,7 @@
       same.push(el);
       old.set(el.outerHTML, same);
     }
+    const loading = [];
     for (const el of Array.from(t.content.children)) {
       const kept = old.get(el.outerHTML);
       if (kept && kept.length) {
@@ -975,8 +976,16 @@
         node.text = el.text;
       }
       document.head.appendChild(node);
+      if (node.localName === "link" && node.rel === "stylesheet") {
+        loading.push(new Promise((r) => (node.onload = node.onerror = r)));
+      }
     }
     for (const same of old.values()) for (const el of same) el.remove();
+    // Stylesheets it added, still loading: content they style waits for them, as a
+    // streamed boundary does (at most 3 s), so it never shows unstyled.
+    return loading.length
+      ? Promise.race([Promise.all(loading), new Promise((r) => setTimeout(r, 3000))])
+      : null;
   }
 
   // ---- errors (debug mode) ---------------------------------------------------------
@@ -1042,6 +1051,21 @@
     };
     if (socket.readyState === 1) socket.onopen();
     const receive = (data) => {
+      if (data.head != null && !data.init) {
+        // New <head> tags first; content a new stylesheet styles waits for it (a
+        // section that arrived over the connection), and later messages wait too.
+        const styled = setHead(data.head);
+        delete data.head;
+        if (styled) {
+          const gate = styled.then(() => {
+            if (animating === gate) animating = null;
+            receive(data); // may start a view transition, which then holds the queue
+            while (waiting.length && !animating) receive(waiting.shift());
+          });
+          animating = gate;
+          return;
+        }
+      }
       if (data.vt && !data.init && document.startViewTransition) {
         // Types (add_transition_type) need the object form, where the browser has it.
         const types = Array.isArray(data.vt) ? data.vt : [];

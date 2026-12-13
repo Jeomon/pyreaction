@@ -11,8 +11,11 @@ What happens between the first request and a live, updating page.
    response when ready, with any stylesheet it needs: the content shows once that
    has loaded. The render is kept for a few seconds for the page's live connection.
 2. `client.js`, a single script with no dependencies, opens a WebSocket for the
-   same URL (a streamed page opens it from its first chunk, so the handshake is done
-   by the end of the stream). The server takes over the kept render (or renders
+   same URL. A streamed page opens it from its first chunk and goes live as soon as
+   it connects, as React hydrates a streamed page selectively: what has not
+   streamed yet goes out as it is (a fallback), and sections still loading arrive
+   over the connection, so the page takes clicks while they load. A browser
+   without JavaScript gets every section in the HTML. The server takes over the kept render (or renders
    again). For the kept render it sends only what the HTML cannot carry: node ids in
    document order, a checksum of the page's shape, event listeners and live values
    such as a select's; otherwise each node's attributes and events too. The browser
