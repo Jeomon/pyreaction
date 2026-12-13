@@ -41,7 +41,7 @@ async def start(monkeypatch):
     root.attach(sent.append)
     await root.settle()
     sent.clear()
-    root._last_low = 1.0  # the last transition pass was long: render the next as a draft
+    root._last_low, root._last_low_count = 1.0, 99  # the last transition pass was long: render the next as a draft
     return root, sent
 
 
@@ -113,7 +113,7 @@ def test_a_draft_that_mounts_and_unmounts_rolls_back_cleanly(monkeypatch):
         await root.settle()
         sent.clear()
         mounts.clear()
-        root._last_low = 1.0
+        root._last_low, root._last_low_count = 1.0, 99
         before = sorted(root.hosts)
         transition(lambda: (setters["count"](6), [setters[i](100 + i) for i in range(3)]))  # mounts three rows; three more renders follow
         for _ in range(100):
@@ -127,11 +127,28 @@ def test_a_draft_that_mounts_and_unmounts_rolls_back_cleanly(monkeypatch):
         assert sorted(mounts) == [3, 4, 5]  # effects of discarded mounts never ran twice
         assert len(root.hosts) == len(before) + 3  # three new rows, one li each; nothing leaked
         # shrinking in a draft, interrupted, then committed
-        root._last_low = 1.0
+        root._last_low, root._last_low_count = 1.0, 99
         sent.clear()
         transition(lambda: setters["count"](1))
         await root.settle()
         assert len([h for h in root.hosts.values() if h.type == "li"]) == 1
+        root.close()
+
+    asyncio.run(main())
+
+
+def test_a_pass_of_one_big_component_does_not_start_a_draft(monkeypatch):
+    async def main():
+        root, sent = await start(monkeypatch)
+        root._last_low, root._last_low_count = 1.0, 1  # long, but it was one component
+        seen = []
+        transition(lambda: [setters[i](i + 10) for i in range(5)])
+        for _ in range(50):
+            await asyncio.sleep(0)
+            seen.append(root._draft)
+        await root.settle()
+        assert not any(seen) and root.draft_aborts == 0
+        assert all(f"row{i}={i + 10}" in texts(sent) for i in range(5))
         root.close()
 
     asyncio.run(main())

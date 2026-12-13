@@ -13,7 +13,14 @@ between minor versions.
   priority, so an urgent render skips a pending transition update and the
   transition replays it in order. After a transition pass over 5 ms, the next one
   renders as a draft in slices, held back from the browser and thrown away (the
-  tree, hooks and queues put back) if an event arrives, then rendered again.
+  tree, hooks and queues put back) if an event arrives, then rendered again. Drafts are used only when that pass rendered
+  more than 8 components: a draft yields between components, so one large
+  component cannot be interrupted and journaling would only slow it.
+- Benchmarks: `benchmarks/bench.py` also measures first HTML, the snapshot a
+  connecting browser gets, bytes on the wire, many small components, debug-mode
+  mount, memory per open page, and how soon an urgent update goes out during a
+  long transition. New `benchmarks/load.py` (concurrent pages on a real server) and
+  `benchmarks/reconnect.py` (a `reaction dev` restart).
 - `postpone()`: leaves a component out of a `prerender` shell, so the static page
   has a hole (the nearest `Suspense` fallback) that the live page fills. On a normal
   request it does nothing. `create_app(shells=prerender(app, live=True))` serves

@@ -74,6 +74,10 @@ LIVE_OFFLOAD_AFTER = 0.005
 # away if anything arrives meanwhile (React's interruptible transition render).
 DRAFT_AFTER = 0.005
 DRAFT_SLICE = 0.005
+# ...and only if that pass rendered more than this many components: a draft yields
+# between components, so one big component cannot be interrupted, and journaling
+# would only slow it down.
+DRAFT_MIN_COMPONENTS = 8
 
 
 def _too_many_renders(name: str) -> RuntimeError:
@@ -938,6 +942,8 @@ class Root:
         self.prerendering = False
         self._in_slice = False
         self._last_low = 0.0
+        self._last_low_count = 0  # components that pass rendered
+        self._pass_renders: dict[ComponentNode, int] = {}
         self.draft_aborts = 0
         self._seq = itertools.count()
         self._effects: list[EffectSlot] = []
@@ -1570,6 +1576,7 @@ class Root:
         if (
             self._low and self._draft is None and not self._dirty and self._sink is not None
             and self._loop is not None and self._offload_work is None and self._last_low >= DRAFT_AFTER
+            and self._last_low_count > DRAFT_MIN_COMPONENTS
             and not self._busy and not self.pending_events
         ):
             self._start_draft()
@@ -1606,6 +1613,7 @@ class Root:
                 return
             self._draft = None
             self._last_low = draft.spent
+            self._last_low_count = len(draft.renders)
             for fn in draft.late:
                 try:
                     fn()
@@ -1792,6 +1800,7 @@ class Root:
                 self._last_render = time.perf_counter() - start
                 if self._promoted:
                     self._last_low = self._last_render
+                    self._last_low_count = len(self._pass_renders)
         finally:
             self._flushing = False
             self._promoted.clear()
@@ -1801,6 +1810,7 @@ class Root:
         if renders is None:
             renders = {}
         rendered = False
+        self._pass_renders = renders
         while self._dirty:
             if rendered and deadline is not None and time.perf_counter() > deadline:
                 return  # the rest waits for the next slice of the draft
