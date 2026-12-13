@@ -69,6 +69,11 @@ MAX_RENDERS = 50
 # renders its next one in a worker thread, so it does not hold up the other pages
 # on the event loop; CPython switches threads every 5 ms (sys.getswitchinterval).
 LIVE_OFFLOAD_AFTER = 0.005
+# A transition pass that took longer than DRAFT_AFTER renders next as a draft: in
+# slices of DRAFT_SLICE seconds, with the event loop free between them, and thrown
+# away if anything arrives meanwhile (React's interruptible transition render).
+DRAFT_AFTER = 0.005
+DRAFT_SLICE = 0.005
 
 
 def _too_many_renders(name: str) -> RuntimeError:
@@ -121,6 +126,55 @@ def _gc_paused() -> Iterator[None]:
             _gc_pauses -= 1
             if _gc_pauses == 0 and _gc_resume:
                 gc.enable()
+
+
+_SLOT_NAMES: dict[type, tuple[str, ...]] = {}
+
+
+def _state(obj: Any) -> dict[str, Any]:
+    """A shallow copy of ``obj``'s attributes (slots and ``__dict__``)."""
+    cls = type(obj)
+    names = _SLOT_NAMES.get(cls)
+    if names is None:
+        found: list[str] = []
+        for klass in cls.__mro__:
+            slots = klass.__dict__.get("__slots__", ())
+            found.extend((slots,) if isinstance(slots, str) else slots)
+        names = _SLOT_NAMES[cls] = tuple(found)
+    out = {name: getattr(obj, name) for name in names if hasattr(obj, name)}
+    if hasattr(obj, "__dict__"):
+        out.update(vars(obj))
+    return out
+
+
+class _Draft:
+    """A transition render that has not reached the browser: what it changed, so
+    :meth:`Root._abort_draft` can put the tree back, and what waits for its commit."""
+
+    __slots__ = (
+        "saved", "components", "hosts", "late", "renders", "spent", "origin", "ops", "effects",
+        "visibility", "vt_pass", "vt_exits", "counters", "sets",
+    )
+
+    def __init__(self, root: Root, origin: list[ComponentNode]) -> None:
+        # id -> (object, its attributes before the draft first changed it)
+        self.saved: dict[int, tuple[Any, dict[str, Any]]] = {}
+        self.components: list[ComponentNode] = []  # mounted by the draft
+        self.hosts: list[HostNode] = []
+        self.late: list[Callable[[], None]] = []  # refs and teardowns, run at commit
+        self.renders: dict[ComponentNode, int] = {}
+        self.spent = 0.0
+        self.origin = origin
+        self.ops = len(root.ops)
+        self.effects = len(root._effects)
+        self.visibility = len(root._visibility)
+        self.vt_pass = len(root._vt_pass)
+        self.vt_exits = len(root._vt_exits)
+        self.counters = {
+            name: getattr(root, name)
+            for name in ("portals", "_hidden", "_view_transitions", "_animate", "_vt_eligible")
+        }
+        self.sets = {name: set(getattr(root, name)) for name in ("_vt_changed", "_browser_only", "_suspense_tasks")}
 
 
 class TextNode:
@@ -876,6 +930,13 @@ class Root:
         self._visibility: list[ComponentNode] = []
         # Nodes rendering in their low-priority turn this pass (see in_low_turn).
         self._promoted: set[ComponentNode] = set()
+        # The transition render in progress, if it is a draft (see _Draft); whether a
+        # slice of it is running now; how long the last low-priority pass took; and
+        # how many drafts were thrown away.
+        self._draft: _Draft | None = None
+        self._in_slice = False
+        self._last_low = 0.0
+        self.draft_aborts = 0
         self._seq = itertools.count()
         self._effects: list[EffectSlot] = []
         self._flush_scheduled = False
@@ -1120,6 +1181,7 @@ class Root:
         self._sink(message)
 
     def detach(self) -> None:
+        self._abort_draft(requeue=False)
         """Stop sending: the connection dropped. State, queued events and background
         work carry on (effects wait), and :meth:`attach` resumes the page."""
         self._sink = None
@@ -1131,6 +1193,7 @@ class Root:
 
     def close(self) -> None:
         """Unmount everything, running effect cleanups and cancelling tasks."""
+        self._abort_draft(requeue=False)
         if self._offload_work is not None and threading.get_ident() != self._render_thread:
             # A render is running in a worker thread: unmounting under it would break
             # it, so the page closes as soon as it returns.
@@ -1332,6 +1395,8 @@ class Root:
 
     def call(self, fn: Callable[[], None]) -> None:
         """Run ``fn`` on this root's event loop; state setters go through here."""
+        if self._draft is not None and not self._in_slice and threading.get_ident() == self._loop_thread:
+            self._abort_draft()  # an update arrived: the draft renders again afterwards
         if self._render_thread is not None and threading.get_ident() == self._render_thread:
             fn()  # the render in a worker thread updating its own tree (state set while rendering)
             return
@@ -1367,6 +1432,8 @@ class Root:
         with self._from_threads_lock:
             pending, self._from_threads = self._from_threads, []
             self._drain_scheduled = False
+        if pending and self._draft is not None and not self._in_slice:
+            self._abort_draft()
         for fn in pending:
             fn()
 
@@ -1388,6 +1455,8 @@ class Root:
             return
         if node.dirty:
             return
+        if self._draft is not None:
+            self._save(node)
         node.dirty = True
         heapq.heappush(self._dirty, (node.depth, next(self._seq), node))
         self.request_flush()
@@ -1488,6 +1557,173 @@ class Root:
         if low:
             self.request_flush()
 
+    def _start_low(self) -> None:
+        """The low-priority updates' turn: as a draft when the last such pass was long
+        enough to hold up events, else all at once."""
+        if self._sink is not None and (self._busy or self.pending_events):
+            self._low_scheduled = True  # events first; look again once the worker is idle
+            assert self._loop is not None
+            self._loop.call_later(0.001, self._low_turn)
+            return
+        if (
+            self._low and self._draft is None and not self._dirty and self._sink is not None
+            and self._loop is not None and self._offload_work is None and self._last_low >= DRAFT_AFTER
+            and not self._busy and not self.pending_events
+        ):
+            self._start_draft()
+        else:
+            self._promote_low()
+
+    def _start_draft(self) -> None:
+        low, self._low = self._low, {}
+        origin = [node for node in low if node.mounted and not node.dirty]
+        draft = self._draft = _Draft(self, origin)
+        self._promoted.update(low)
+        self._vt_eligible = True
+        for node in origin:
+            node.dirty = True
+            heapq.heappush(self._dirty, (node.depth, next(self._seq), node))
+        self.spawn(self._draft_pass(draft))
+
+    async def _draft_pass(self, draft: _Draft) -> None:
+        """Render the draft in slices, yielding to the loop between them. If nothing
+        interrupts it, commit: the refs and teardowns it held run, and the ops go out."""
+        try:
+            while self._draft is draft and self._dirty:
+                start = time.perf_counter()
+                self._in_slice = self._flushing = True
+                try:
+                    with _gc_paused():
+                        self._render_all_dirty(start + DRAFT_SLICE, draft.renders)
+                finally:
+                    self._in_slice = self._flushing = False
+                draft.spent += time.perf_counter() - start
+                if self._dirty:
+                    await asyncio.sleep(0)
+            if self._draft is not draft:
+                return
+            self._draft = None
+            self._last_low = draft.spent
+            for fn in draft.late:
+                try:
+                    fn()
+                except Exception as exc:
+                    self.report(exc, "committing a transition")
+            self._promoted.clear()
+            self.flush()
+        except Exception as exc:
+            if self._draft is draft:
+                self._abort_draft(requeue=False)
+            self.report(exc, "rendering a transition")
+
+    def _save(self, obj: Any) -> None:
+        """Remember ``obj`` as it is, before the draft changes it (once)."""
+        saved = self._draft.saved  # type: ignore[union-attr]
+        key = id(obj)
+        if key in saved:
+            return
+        state = _state(obj)
+        saved[key] = (obj, state)
+        kind = type(obj)
+        if kind is ComponentNode:
+            hooks = obj.hooks
+            if hooks:
+                state["hooks"] = list(hooks)
+                for slot in hooks:
+                    if id(slot) not in saved:
+                        saved[id(slot)] = (slot, _state(slot))
+            if type(obj.pending_effects) is list:
+                state["pending_effects"] = list(obj.pending_effects)
+        elif kind is HostNode and obj.extra is not None and id(obj.extra) not in saved:
+            saved[id(obj.extra)] = (obj.extra, _state(obj.extra))
+
+    def _abort_draft(self, requeue: bool = True) -> None:
+        """Throw the draft away: the tree, hooks and queues are as before it, and its
+        updates wait for their next turn (they render again from the start)."""
+        draft = self._draft
+        if draft is None:
+            return
+        self._draft = None
+        self.draft_aborts += 1
+        for node in draft.components:  # what it mounted
+            node.mounted = node.dirty = False
+            for slot in node.hooks or ():
+                if hasattr(slot, "dispose"):
+                    try:
+                        slot.dispose()
+                    except Exception as exc:
+                        self.report(exc, f"discarding {node.name}")
+            for provider in node.subscriptions or ():
+                if provider.subscribers is not None:
+                    provider.subscribers.discard(node)
+            self._location_subs.discard(node)
+            self._head.pop(node, None)
+            self._low.pop(node, None)
+        for host in draft.hosts:
+            self.hosts.pop(host.id, None)
+        for obj, state in draft.saved.values():
+            for name, value in state.items():
+                setattr(obj, name, value)
+        del self.ops[draft.ops:]
+        del self._effects[draft.effects:]
+        del self._visibility[draft.visibility:]
+        del self._vt_pass[draft.vt_pass:]
+        del self._vt_exits[draft.vt_exits:]
+        for name, value in draft.counters.items():
+            setattr(self, name, value)
+        for name, values in draft.sets.items():
+            current = getattr(self, name)
+            current.clear()
+            current.update(values)
+        self._dirty.clear()
+        self._reshaped.clear()
+        self._promoted.clear()
+        for node in draft.origin:
+            node.dirty = False
+            if requeue and node.mounted:
+                self._low[node] = None
+        if self._low:
+            self.request_flush()  # its tail schedules the low-priority turn again
+
+    def _draft_unmount(self, node: Any, emit: bool) -> None:
+        """A draft removed ``node``: its DOM goes at once (in the held ops), the rest
+        (cleanups, refs, disposal) at commit. Marked unmounted so it renders no more."""
+        if emit:
+            self._emit_removals(node)
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            kind = type(current)
+            if kind is ComponentNode:
+                self._save(current)
+                current.mounted = current.dirty = False
+            if kind is not TextNode:
+                stack.extend(current.children)
+        assert self._draft is not None
+        self._draft.late.append(lambda: self._unmount_after(node))
+
+    def _unmount_after(self, node: Any) -> None:
+        # Teardown at commit: the nodes were marked unmounted when the draft removed them.
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if type(current) is ComponentNode:
+                current.mounted = True
+            if type(current) is not TextNode:
+                stack.extend(current.children)
+        self._unmount(node, False)
+
+    def _emit_removals(self, node: Any) -> None:
+        kind = type(node)
+        if kind is TextNode:
+            self.ops.append(["r", node.id])
+        elif kind is HostNode:
+            if node.type != PORTAL:  # a portal's removal is sent when it is torn down
+                self.ops.append(["r", node.id])
+        else:
+            for child in node.children:
+                self._emit_removals(child)
+
     def request_flush(self) -> None:
         """Send what is pending at the end of this event-loop tick."""
         if self._holding:
@@ -1511,6 +1747,9 @@ class Root:
         Updates made in the same event-loop tick are batched into one flush.
         Before :meth:`attach` this only renders; nothing is sent and no effect runs.
         """
+        if self._draft is not None:
+            self._flush_scheduled = False
+            return  # the draft commits (and flushes) itself; real interruptions abort it elsewhere
         if self._offload_work is not None and threading.get_ident() != self._render_thread:
             # A worker thread is rendering this tree: flush once it returns.
             if not self._flush_scheduled:
@@ -1537,7 +1776,7 @@ class Root:
 
     def _low_turn(self) -> None:
         self._low_scheduled = False
-        self._promote_low()
+        self._start_low()
 
     def _render_dirty(self) -> None:
         self._flushing = True
@@ -1549,14 +1788,21 @@ class Root:
                 self._render_all_dirty()
             if self._sink is not None:
                 self._last_render = time.perf_counter() - start
+                if self._promoted:
+                    self._last_low = self._last_render
         finally:
             self._flushing = False
             self._promoted.clear()
         self._report_profiles()
 
-    def _render_all_dirty(self) -> None:
-        renders: dict[ComponentNode, int] = {}
+    def _render_all_dirty(self, deadline: float | None = None, renders: dict[ComponentNode, int] | None = None) -> None:
+        if renders is None:
+            renders = {}
+        rendered = False
         while self._dirty:
+            if rendered and deadline is not None and time.perf_counter() > deadline:
+                return  # the rest waits for the next slice of the draft
+            rendered = True
             _, _, node = heapq.heappop(self._dirty)
             if not node.dirty or not node.mounted:
                 continue
@@ -1957,7 +2203,7 @@ class Root:
                 else:
                     await self._run_effects_async(job)
                 await self.idle()
-                if self._dirty:
+                if self._dirty and self._draft is None:  # a draft's queue is its own
                     if self._slow():
                         await self._offload(self._render_dirty)
                     self.flush()
@@ -2066,7 +2312,12 @@ class Root:
 
         while True:
             if not self._dirty and self._low and not self._low_scheduled:
-                self._promote_low()  # nothing urgent left: low-priority work's turn
+                self._start_low()  # nothing urgent left: low-priority work's turn
+            if self._draft is not None:
+                if loop.time() > deadline:
+                    return False
+                await asyncio.sleep(0.001)  # a draft renders in slices on this loop
+                continue
             if self._dirty:
                 if self._sink is not None:
                     await self._flush_async()  # a slow page renders in a worker thread
@@ -2275,6 +2526,8 @@ class Root:
         Once attached, events queue and run one at a time, each seeing the page as
         the previous one left it; before that (tests, server rendering) they run now.
         """
+        if self._draft is not None and not self._in_slice:
+            self._abort_draft()
         if isinstance(node_id, list):
             if self._queue is not None:
                 self.pending_events += 1
@@ -2562,6 +2815,8 @@ class Root:
             # A memo child with the same props, tested here rather than in _update:
             # one call fewer for each of a long list's unchanged rows.
             if prev.memo and not prev.dirty and (prev.element is item or _memo_same(item, prev.element)):
+                if self._draft is not None:
+                    self._save(prev)
                 prev.element = item
             else:
                 update(prev, item)
@@ -2601,6 +2856,8 @@ class Root:
                 item_type = str if type(item) is str else item.type
                 if prev is not None and (prev.type is item_type or prev.type == item_type):
                     if prev.memo and not prev.dirty and (prev.element is item or _memo_same(item, prev.element)):
+                        if self._draft is not None:
+                            self._save(prev)
                         prev.element = item
                     else:
                         update(prev, item)
@@ -2621,12 +2878,16 @@ class Root:
             prev = old[i + shift]
             item = pairs[i][1]
             if prev.memo and not prev.dirty and (prev.element is item or _memo_same(item, prev.element)):
+                if self._draft is not None:
+                    self._save(prev)
                 prev.element = item
             else:
                 update(prev, item)
             result.append(prev)
         if leftovers:
             host = parent if type(parent) is HostNode else self._host_of(parent)
+            if self._draft is not None:
+                self._save(host)
             if not reshaped and not host.reshaped:
                 # Only removals: drop their DOM ids from the host's order, no sync.
                 if host is parent and not result:
@@ -2652,6 +2913,8 @@ class Root:
         if isinstance(item.type, JsComponent) or item.type == PORTAL:
             host = HostNode(next(self._ids), item, key, parent)
             self.hosts[host.id] = host
+            if self._draft is not None:
+                self._draft.hosts.append(host)
             if item.type == PORTAL:
                 host.ns = None
                 self.portals += 1
@@ -2670,6 +2933,8 @@ class Root:
         if type(item.type) is str and item.type != FRAGMENT:
             host = HostNode(next(self._ids), item, key, parent)
             self.hosts[host.id] = host
+            if self._draft is not None:
+                self._draft.hosts.append(host)
             text = _only_text(item)
             if text is not None:
                 host.text = text
@@ -2687,12 +2952,16 @@ class Root:
             self._attach_ref(host, item.ref)
             return host
         node = ComponentNode(self, item, key, parent)
+        if self._draft is not None:
+            self._draft.components.append(node)
         self._render(node, item)
         return node
 
     def _update(self, node: Any, item: Any) -> None:
         if isinstance(node, TextNode):
             if node.text != item:
+                if self._draft is not None:
+                    self._save(node)
                 self.ops.append(_text_op("x", node.id, node.text, item))
                 node.text = item
             return
@@ -2705,12 +2974,16 @@ class Root:
             if node.element is item:
                 return
             if isinstance(node.type, Component) and node.type.memo and _memo_same(item, node.element):
+                if self._draft is not None:
+                    self._save(node)
                 node.element = item
                 return
         self._render(node, item)
 
     def _diff_host(self, node: HostNode, item: Element) -> None:
         ops = self.ops
+        if self._draft is not None:
+            self._save(node)
         old_attrs, new_attrs = node.attrs, item.attrs
         if isinstance(node.type, JsComponent) or node.type == PORTAL:
             # A module gets all its props at once; callbacks are looked up on dispatch.
@@ -2785,6 +3058,8 @@ class Root:
             if node.profile is not None:
                 self._add_profile(node, phase, time.perf_counter() - start, start)
             return
+        if self._draft is not None:
+            self._save(node)
         node.dirty = False
         node.element = item
         kind = node.type
@@ -2856,7 +3131,10 @@ class Root:
             children = out if isinstance(out, (list, tuple)) else (out,)
         else:
             if item.ref is not None and kind == FRAGMENT:
-                self._fragment_ref(node, item.ref)
+                if self._draft is not None:
+                    self._draft.late.append(lambda: self._fragment_ref(node, item.ref))
+                else:
+                    self._fragment_ref(node, item.ref)
             if isinstance(kind, Context):
                 value = item.kwargs.get("value")
                 if not same(value, node.value):
@@ -2949,6 +3227,8 @@ class Root:
         old = host.dom
         if new == old:
             return
+        if self._draft is not None:
+            self._save(host)
         host.dom = new
         # Nodes still at the same place from either end stay; only the part between
         # needs the longest-increasing-run search (an insertion at the top of 10,000
@@ -2977,6 +3257,9 @@ class Root:
         """Give ``ref`` the element: a ref object gets it in ``.current``; a function
         is called with it, and may return a cleanup for when it is detached."""
         if ref is None:
+            return
+        if self._draft is not None:
+            self._draft.late.append(lambda: self._attach_ref(node, ref))
             return
         extra = self._extra(node)
         extra.ref = ref
@@ -3009,6 +3292,11 @@ class Root:
             self.report(exc, "a callback ref")
 
     def _swap_ref(self, node: HostNode, item: Element) -> None:
+        if self._draft is not None:
+            extra = node.extra
+            if (extra.ref if extra is not None else None) is not item.ref:
+                self._draft.late.append(lambda: self._swap_ref(node, item))
+            return
         extra = node.extra
         if (extra.ref if extra is not None else None) is not item.ref:
             self._release_ref(node)
@@ -3049,6 +3337,9 @@ class Root:
         return ["c", host.id, host.type]
 
     def _unmount(self, node: Any, emit: bool) -> None:
+        if self._draft is not None:
+            self._draft_unmount(node, emit)
+            return
         kind = type(node)
         if kind is TextNode:
             if emit:
@@ -3209,6 +3500,8 @@ class Root:
         while not isinstance(host, HostNode):
             host = host.parent
         if not host.reshaped:
+            if self._draft is not None:
+                self._save(host)
             host.reshaped = True
             self._reshaped.append(host)
 

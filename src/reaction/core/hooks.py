@@ -167,6 +167,8 @@ class _QueuedSlot:
 
     def update(self, fn: Callable[[Any], Any], low: bool) -> None:
         root = self.node.root
+        if root._draft is not None:
+            root._save(self)  # set while a draft renders (a Suspense boundary waiting)
         if low and root.defers(self.node):
             if self.queue is None:
                 self.base, self.queue = self.value, []
